@@ -14,10 +14,11 @@ class SourceLimits:
     cut: list[dict[str, str | int]] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     directories: list[dict[str, str | int]] = field(default_factory=list)
+    unreadable: list[str] = field(default_factory=list)
 
     @property
     def limited(self) -> bool:
-        return bool(self.cut or self.skipped or self.directories)
+        return bool(self.cut or self.skipped or self.directories or self.unreadable)
 
     def record_directory(self, uri: str, limit: int) -> None:
         self.directories.append({"uri": uri, "limit": limit})
@@ -28,15 +29,26 @@ class SourceLimits:
             "cut": self.cut,
             "skipped": self.skipped,
             "directories": self.directories,
+            "unreadable": self.unreadable,
         }
 
     def failure_message(self) -> str:
-        affected = dict.fromkeys(
-            [str(entry["uri"]) for entry in self.cut]
-            + self.skipped
-            + [str(entry["uri"]) for entry in self.directories]
+        counts = (
+            f"{len(self.cut)} cut, {len(self.skipped)} skipped, "
+            f"{len(self.directories)} capped "
+            f"{'directory' if len(self.directories) == 1 else 'directories'}, "
+            f"{len(self.unreadable)} unreadable"
         )
-        return "Rules compile source limits exceeded: " + ", ".join(affected)
+        examples = dict.fromkeys(
+            [str(entry["uri"]) for entry in self.cut[:1]]
+            + self.skipped[:1]
+            + [str(entry["uri"]) for entry in self.directories[:1]]
+            + self.unreadable[:1]
+        )
+        preview = ", ".join(uri if len(uri) <= 80 else uri[:77] + "..." for uri in examples)
+        return (
+            f"Rules compile source limits exceeded: {counts}. See result.source_limits. {preview}"
+        )
 
 
 @dataclass
@@ -53,6 +65,7 @@ class SourceText:
 
     @property
     def text(self) -> str:
+        # Join file chunks after slicing so the separators do not use this source's budget.
         return "\n\n".join(self._chunks)
 
     def add(self, uri: str, content: str) -> None:

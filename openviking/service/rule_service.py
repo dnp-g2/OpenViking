@@ -692,6 +692,7 @@ class RuleService:
             await self._ensure_rule_directories(ctx)
         source_text, source_uris = await self._collect_sources(request, ctx, source_limits)
         if fail_on_limit:
+            # Collection may already have ingested new resources.
             if source_limits.limited:
                 raise InvalidArgumentError(source_limits.failure_message())
             await self._ensure_rule_directories(ctx)
@@ -1343,11 +1344,10 @@ class RuleService:
                 if child_stat.get("isDir"):
                     continue
                 content = await fs.read_visible(child_uri, ctx)
-            except (NotFoundError, UnicodeError):
-                continue
-            except (AGFSClientError, OpenVikingError):
-                # Reads made only for the report must preserve the old compile outcome.
-                if source.remaining or not source.has_text:
+            except (AGFSClientError, OpenVikingError, UnicodeError) as exc:
+                if source.has_text and source.remaining == 0:
+                    source.limits.unreadable.append(child_uri)
+                elif not isinstance(exc, (NotFoundError, UnicodeError)):
                     raise
                 continue
             source.add(child_uri, content)

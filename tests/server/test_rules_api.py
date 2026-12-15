@@ -81,6 +81,7 @@ async def test_rule_compile_route_reports_source_limits(
         "cut": [{"uri": uri, "kept_chars": kept, "total_chars": len(header) + len(content)}],
         "skipped": [],
         "directories": [],
+        "unreadable": [],
     }
     if expected_status == "failed":
         assert uri in task["error"]
@@ -155,6 +156,7 @@ async def test_rule_compile_route_runs_with_real_task_tracker(client, app, monke
         "cut": [],
         "skipped": [],
         "directories": [],
+        "unreadable": [],
     }
     [root] = task["result"]["source_uris"]
     read = await client.get("/api/v1/content/read", params={"uri": f"{root}/guidelines.md"})
