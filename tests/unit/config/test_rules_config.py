@@ -4,6 +4,21 @@ from openviking_cli.utils.config.jev_config import JevConfig
 from openviking_cli.utils.config.open_viking_config import OpenVikingConfig
 
 
+def test_rule_source_limit_policy_defaults_to_warn():
+    assert OpenVikingConfig.from_dict({}).rules.on_source_limit == "warn"
+
+
+@pytest.mark.parametrize("policy", ["warn", "fail"])
+def test_rule_source_limit_policy_accepts_supported_values(policy):
+    config = OpenVikingConfig.from_dict({"rules": {"on_source_limit": policy}})
+    assert config.rules.on_source_limit == policy
+
+
+def test_rule_source_limit_policy_rejects_invalid_value():
+    with pytest.raises(ValueError, match="on_source_limit"):
+        OpenVikingConfig.from_dict({"rules": {"on_source_limit": "ignore"}})
+
+
 def test_rule_cleanup_defaults_to_thirty_day_interval():
     config = OpenVikingConfig.from_dict({})
 

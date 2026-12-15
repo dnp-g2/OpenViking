@@ -21,6 +21,7 @@ from openviking.core.uri_validation import validate_request_viking_uri
 from openviking.models.vlm.llm import parse_json_from_response
 from openviking.observability.log_safety import safe_uri_for_log
 from openviking.parse.parsers.media.constants import MEDIA_EXTENSIONS
+from openviking.pyagfs import AGFSClientError
 from openviking.server.error_mapping import mapped_error_result
 from openviking.server.identity import RequestContext
 from openviking.server.resource_ingest import (
@@ -34,6 +35,7 @@ from openviking.service.rule_jev import (
     RuleJevInput,
     ScenarioJevClient,
 )
+from openviking.service.rule_source_limits import SourceLimits, SourceText, source_limit_policy
 from openviking.service.search_service import SearchService
 from openviking.service.task_domain import TaskPatch, task_failure_to_error
 from openviking.service.task_tracker import TaskRecord, TaskStatus, get_task_tracker
@@ -260,6 +262,10 @@ class RuleCompileRequest(BaseModel):
 
     instruction: str | None = Field(default=None, max_length=64_000)
     sources: list[RuleSource] = Field(default_factory=list, max_length=16)
+    on_source_limit: Literal["warn", "fail"] | None = Field(
+        default=None,
+        description="Override the server's rules.on_source_limit setting for this compile",
+    )
 
     @model_validator(mode="after")
     def _has_input(self) -> "RuleCompileRequest":
@@ -615,6 +621,7 @@ class RuleService:
             account_id=ctx.account_id,
             user_id=ctx.user.user_id,
         )
+        source_limits = SourceLimits()
         try:
             await tracker.start(
                 task_id,
@@ -637,6 +644,7 @@ class RuleService:
                         request,
                         ctx=ctx,
                         task_id=task_id,
+                        source_limits=source_limits,
                     )
             await tracker.complete(
                 task_id,
@@ -656,7 +664,10 @@ class RuleService:
                 f"RULE_COMPILE_FAILED: {exc}",
                 account_id=ctx.account_id,
                 user_id=ctx.user.user_id,
-                result=mapped_error_result(exc),
+                result={
+                    **(mapped_error_result(exc) or {}),
+                    "source_limits": source_limits.to_dict(),
+                },
             )
         finally:
             await tracker.unregister_running_task(task_id)
@@ -667,10 +678,23 @@ class RuleService:
         *,
         ctx: RequestContext,
         task_id: str,
+        source_limits: SourceLimits | None = None,
     ) -> dict[str, Any]:
-        self._dependencies()
-        await self._ensure_rule_directories(ctx)
-        source_text, source_uris = await self._collect_sources(request, ctx)
+        if source_limits is None:
+            source_limits = SourceLimits()
+        fail_on_limit = (
+            source_limit_policy(
+                getattr(self._rules_config, "on_source_limit", None), request.on_source_limit
+            )
+            == "fail"
+        )
+        if not fail_on_limit:
+            await self._ensure_rule_directories(ctx)
+        source_text, source_uris = await self._collect_sources(request, ctx, source_limits)
+        if fail_on_limit:
+            if source_limits.limited:
+                raise InvalidArgumentError(source_limits.failure_message())
+            await self._ensure_rule_directories(ctx)
         tracker = get_task_tracker()
         await tracker.patch_task(
             task_id,
@@ -816,6 +840,7 @@ class RuleService:
         return {
             "rules_root": _rules_root(ctx),
             "source_uris": source_uris,
+            "source_limits": source_limits.to_dict(),
             "plan_reason": "\n".join(plan_reasons),
             "batch_count": len(batches),
             "operations": operations,
@@ -1185,6 +1210,7 @@ class RuleService:
         self,
         request: RuleCompileRequest,
         ctx: RequestContext,
+        source_limits: SourceLimits,
     ) -> tuple[str, list[str]]:
         _, resources, _ = self._dependencies()
         source_uris: list[str] = []
@@ -1271,34 +1297,32 @@ class RuleService:
         chunks: list[str] = []
         remaining = MAX_SOURCE_CHARS
         for uri in source_uris:
-            text = await self._read_source(uri, ctx, max(remaining, 1))
-            if not text.strip():
+            source = SourceText(remaining, source_limits)
+            await self._read_source(uri, ctx, source)
+            if not source.has_text:
                 raise InvalidArgumentError(
                     "rules/compile only supports sources that contain readable text after "
                     f"resource parsing: {uri}"
                 )
-            if remaining <= 0:
+            if remaining == 0:
+                source_limits.skipped.append(uri)
                 continue
+            text = source.text
             chunks.append(text)
-            remaining -= len(text)
+            # Charge directory separators after cutting that directory's text.
+            remaining = max(0, remaining - len(text))
         return "\n\n".join(chunks), source_uris
 
-    async def _read_source(
-        self,
-        uri: str,
-        ctx: RequestContext,
-        limit: int,
-    ) -> str:
+    async def _read_source(self, uri: str, ctx: RequestContext, source: SourceText) -> None:
         fs, _, _ = self._dependencies()
         stat = await fs.stat(uri, ctx)
         if not stat.get("isDir"):
             try:
                 content = await fs.read_visible(uri, ctx)
             except UnicodeError:
-                return ""
-            if not content.strip():
-                return ""
-            return f"## Source: {uri}\n{content}"[:limit]
+                return
+            source.add(uri, content)
+            return
 
         page = await fs.ls(
             uri,
@@ -1308,11 +1332,11 @@ class RuleService:
             node_limit=MAX_SOURCE_FILES,
             level_limit=12,
         )
-        chunks: list[str] = []
-        used = 0
+        if page.has_more:
+            source.limits.record_directory(uri, MAX_SOURCE_FILES)
         for entry in page.entries:
             child_uri = entry if isinstance(entry, str) else str(entry.get("uri") or "")
-            if not child_uri or used >= limit:
+            if not child_uri:
                 continue
             try:
                 child_stat = await fs.stat(child_uri, ctx)
@@ -1321,13 +1345,14 @@ class RuleService:
                 content = await fs.read_visible(child_uri, ctx)
             except (NotFoundError, UnicodeError):
                 continue
-            if not content.strip():
+            except (AGFSClientError, OpenVikingError):
+                # Reads made only for the report must preserve the old compile outcome.
+                if source.remaining or not source.has_text:
+                    raise
                 continue
-            chunk = f"## Source: {child_uri}\n{content}"
-            chunk = chunk[: limit - used]
-            chunks.append(chunk)
-            used += len(chunk)
-        return "\n\n".join(chunks)
+            source.add(child_uri, content)
+            if source.budget == 0 and source.has_text:
+                break
 
     async def _recall_scenarios(
         self,
