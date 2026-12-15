@@ -3,7 +3,9 @@ import json
 import pytest
 import yaml
 
+from openviking.server.identity import RequestContext, Role
 from openviking.service.rule_service import RULE_SCHEMA, SCENARIO_SCHEMA
+from openviking_cli.session.user_id import UserIdentifier
 from openviking_cli.utils.config.vlm_config import VLMConfig
 from tests.server.test_api_resources import _wait_task_terminal
 
@@ -22,6 +24,73 @@ async def test_rule_routes_reject_empty_inputs(client):
     search_error = search_response.json()["error"]
     assert search_error["code"] == "INVALID_ARGUMENT"
     assert "task_context" in search_error["message"]
+
+
+@pytest.mark.asyncio
+async def test_rule_compile_route_rejects_invalid_source_limit_policy(client):
+    response = await client.post(
+        "/api/v1/rules/compile",
+        json={"instruction": "Record decisions.", "on_source_limit": "ignore"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "on_source_limit" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured,override,expected_status",
+    [
+        ("warn", None, "completed"),
+        ("fail", "warn", "completed"),
+        ("fail", None, "failed"),
+        ("warn", "fail", "failed"),
+    ],
+)
+async def test_rule_compile_route_reports_source_limits(
+    client, service, monkeypatch, configured, override, expected_status
+):
+    ctx = RequestContext(user=UserIdentifier.the_default_user(), role=Role.ROOT)
+    uri = "viking://resources/policy.md"
+    content = "Record decisions."
+    header = f"## Source: {uri}\n"
+    kept = len(header) + len("Record")
+    await service.viking_fs.write_file(uri, content, ctx=ctx)
+    monkeypatch.setattr(service.rules._rules_config, "on_source_limit", configured)
+    monkeypatch.setattr("openviking.service.rule_service.MAX_SOURCE_CHARS", kept)
+
+    compiler_inputs = []
+
+    async def complete_rule_plan(vlm, prompt, thinking=False, **kwargs):
+        _, _, encoded_sources = prompt.partition("\nparsed_sources:\n")
+        parsed_sources, _ = json.JSONDecoder().raw_decode(encoded_sources)
+        compiler_inputs.append(parsed_sources)
+        return json.dumps({"reason": "Reviewed the source.", "mutations": []})
+
+    monkeypatch.setattr(VLMConfig, "get_completion_async", complete_rule_plan)
+    request = {"sources": [{"resource_uri": uri}]}
+    if override is not None:
+        request["on_source_limit"] = override
+    response = await client.post("/api/v1/rules/compile", json=request)
+    assert response.status_code == 202, response.text
+    task = await _wait_task_terminal(client, response.json()["result"]["task_id"])
+
+    assert task["status"] == expected_status, task
+    assert task["result"]["source_limits"] == {
+        "limited": True,
+        "cut": [{"uri": uri, "kept_chars": kept, "total_chars": len(header) + len(content)}],
+        "skipped": [],
+        "directories": [],
+    }
+    if expected_status == "failed":
+        assert uri in task["error"]
+        assert task["result"]["code"] == "INVALID_ARGUMENT"
+        assert not compiler_inputs
+        library = await client.get("/api/v1/fs/stat", params={"uri": task["resource_id"]})
+        assert library.status_code == 404, library.text
+    else:
+        assert compiler_inputs == [header + "Record"]
+        assert task["result"]["written_uris"] == []
 
 
 @pytest.mark.asyncio
@@ -81,6 +150,12 @@ async def test_rule_compile_route_runs_with_real_task_tracker(client, app, monke
     assert task["status"] == "completed", task
     assert task["stage"] == "completed"
     assert task["result"]["plan_reason"] == plan_reason
+    assert task["result"]["source_limits"] == {
+        "limited": False,
+        "cut": [],
+        "skipped": [],
+        "directories": [],
+    }
     [root] = task["result"]["source_uris"]
     read = await client.get("/api/v1/content/read", params={"uri": f"{root}/guidelines.md"})
     assert read.status_code == 200, read.text
