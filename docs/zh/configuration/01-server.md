@@ -169,13 +169,15 @@ Compiled Rule 的可选模型与生命周期配置：
       "provider": "openai",
       "model": "gpt-4o"
     },
-    "compiler_context_window": 0
+    "compiler_context_window": 0,
+    "on_source_limit": "warn"
   }
 }
 ```
 
 | 字段 | 类型 / 可选值 | 默认值 | 作用 |
 |---|---|---|---|
+| `on_source_limit` | `warn` 或 `fail` | `warn` | `warn` 使用可用文本继续编译并报告限制；`fail` 在触发限制时停止编译 |
 | `jev_rule_matcher` | Jev Noul 配置 / `null` | `null` | Scenario 过滤和 Rule 适用性判断使用的 Jev Noul 模型 |
 | `compiler` | VLM 配置 / `null` | `null` | 专用 Rule Compiler |
 | `compiler_context_window` | `0` 或 integer `>= 2048` | `0` | Compiler 上下文窗口；`0` 表示自动探测并使用保守回退值 |
@@ -186,6 +188,8 @@ Compiled Rule 的可选模型与生命周期配置：
 
 Rule 编译始终以 `thinking=true` 调用专用 Compiler 或回退的账户默认 VLM，
 并覆盖其配置默认值。请使用支持思考模式的模型，否则编译可能失败。
+
+每个编译请求都可以覆盖此设置。请求字段和 `result.source_limits` 报告见[规则 API](../api/26-rules.md#rule_compile)。
 
 #### `rules.jev_rule_matcher`
 

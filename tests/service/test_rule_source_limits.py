@@ -9,6 +9,7 @@ def test_empty_source_limits_report():
         "cut": [],
         "skipped": [],
         "directories": [],
+        "unreadable": [],
     }
 
 
@@ -59,9 +60,36 @@ def test_source_limit_preserves_directory_chunk_budget_and_separators():
         "cut": [{"uri": b, "kept_chars": kept, "total_chars": len(second_header) + 7}],
         "skipped": [c],
         "directories": [{"uri": root, "limit": 128}],
+        "unreadable": [],
     }
     message = limits.failure_message()
     assert all(uri in message for uri in (root, b, c))
+
+
+def test_source_limit_failure_summary_stays_short_and_keeps_the_report_pointer():
+    root = "viking://resources/policy"
+    limits = SourceLimits(
+        cut=[{"uri": f"{root}/cut.md", "kept_chars": 1, "total_chars": 99}],
+        skipped=[f"{root}/{i:03}.md" for i in range(128)],
+        unreadable=[f"{root}/" + "a" * 500 + ".md"],
+    )
+    limits.record_directory(root, 128)
+
+    message = limits.failure_message()
+    assert "1 cut, 128 skipped, 1 capped directory, 1 unreadable" in message
+    assert "result.source_limits" in message
+    assert f"{root}/cut.md" in message
+    assert f"{root}/000.md" in message
+    assert f"{root}/127.md" not in message
+    assert len("RULE_COMPILE_FAILED: " + message) <= 500
+    assert limits.to_dict()["unreadable"] == limits.unreadable
+
+
+def test_unreadable_child_alone_marks_the_report_limited():
+    uri = "viking://resources/policy/unreadable.md"
+    limits = SourceLimits(unreadable=[uri])
+    assert limits.limited
+    assert limits.to_dict()["unreadable"] == [uri]
 
 
 @pytest.mark.parametrize(

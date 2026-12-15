@@ -1700,6 +1700,56 @@ async def test_collect_sources_reports_only_real_directory_overflow(tmp_path, ex
         "cut": [],
         "skipped": [],
         "directories": [{"uri": root, "limit": MAX_SOURCE_FILES}] if extra else [],
+        "unreadable": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_compile_fails_when_a_child_cannot_be_read_after_exact_budget(tmp_path, monkeypatch):
+    ctx = _ctx()
+    root = "viking://resources/policy"
+    first = f"{root}/a.md"
+    unreadable = f"{root}/b.md"
+    content = "Record decisions."
+    budget = len(f"## Source: {first}\n{content}")
+    monkeypatch.setattr("openviking.service.rule_service.MAX_SOURCE_CHARS", budget)
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(first, content, ctx=ctx)
+    await viking_fs.write_file(unreadable, content, ctx=ctx)
+    fs = FSService(viking_fs=viking_fs)
+    read_visible = fs.read_visible
+
+    async def read_with_failure(uri, ctx):
+        if uri == unreadable:
+            raise ProcessingError("Source read failed")
+        return await read_visible(uri, ctx)
+
+    monkeypatch.setattr(fs, "read_visible", read_with_failure)
+    rules = RuleService()
+    rules.set_dependencies(
+        fs=fs,
+        resources=SimpleNamespace(),
+        search=SimpleNamespace(),
+        vlm_resolver=None,
+        rules_config=RulesConfig(on_source_limit="fail"),
+    )
+    request = RuleCompileRequest(sources=[{"resource_uri": root}])
+    warn_limits = SourceLimits()
+    text, uris = await rules._collect_sources(request, ctx, warn_limits)
+    assert text == f"## Source: {first}\n{content}"
+    assert uris == [root]
+    assert warn_limits.unreadable == [unreadable]
+
+    limits = SourceLimits()
+    with pytest.raises(InvalidArgumentError, match="source limits exceeded"):
+        await rules._compile(request, ctx=ctx, task_id="rul_unreadable", source_limits=limits)
+
+    assert limits.to_dict() == {
+        "limited": True,
+        "cut": [],
+        "skipped": [],
+        "directories": [],
+        "unreadable": [unreadable],
     }
 
 
@@ -2299,6 +2349,7 @@ async def test_compile_batches_sequentially_and_writes_once(monkeypatch):
         "cut": [],
         "skipped": [],
         "directories": [],
+        "unreadable": [],
     }
     assert result["operations"][0]["operation"] == "NEW"
     assert all(item["operation"] == "NOOP" for item in result["operations"][1:])
