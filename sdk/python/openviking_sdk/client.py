@@ -2228,6 +2228,7 @@ class AsyncHTTPClient:
         """Compile inline instructions and resource-backed files into durable rules."""
         option_values = dict(options or {})
         raw_sources: Any = option_values.pop("sources", [])
+        on_source_limit = option_values.pop("on_source_limit", None)
         if option_values:
             names = ", ".join(sorted(option_values))
             raise ValueError(f"Unsupported rule compile options: {names}")
@@ -2295,7 +2296,11 @@ class AsyncHTTPClient:
             else:
                 sources.append({"path": value})
 
-        payload = {"instruction": instruction, "sources": sources}
+        payload = {
+            "instruction": instruction,
+            "sources": sources,
+            "on_source_limit": on_source_limit,
+        }
         response = await self._request(
             "POST",
             "/api/v1/rules/compile",
@@ -4026,6 +4031,7 @@ class SyncHTTPClient:
         instruction: Optional[str] = None,
         options: Optional[RuleCompileOptions] = None,
     ) -> Dict[str, Any]:
+        """Compile rules with an optional per-request source limit policy."""
         return run_async(self._async_client.rule_compile(instruction, options))
 
     def rule_search(

@@ -172,6 +172,7 @@ class RuleCompileSource(AddResourceOptions, total=False):
 
 class RuleCompileOptions(_ExtraOptions, total=False):
     sources: List[Union[str, RuleCompileSource]]
+    on_source_limit: Literal["warn", "fail"]
 
 
 class RuleSearchOptions(_ExtraOptions, total=False):

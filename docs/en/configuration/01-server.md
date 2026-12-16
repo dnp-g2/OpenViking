@@ -167,13 +167,15 @@ Optional models and lifecycle settings for compiled Rules:
       "provider": "openai",
       "model": "gpt-4o"
     },
-    "compiler_context_window": 0
+    "compiler_context_window": 0,
+    "on_source_limit": "warn"
   }
 }
 ```
 
 | Field | Type / values | Default | Purpose |
 |---|---|---|---|
+| `on_source_limit` | `warn` or `fail` | `warn` | Continue with available source text and report limits, or stop before compiling rules when a limit is reported |
 | `jev_rule_matcher` | Jev Noul config / `null` | `null` | Jev Noul matcher for Scenario filtering and Rule applicability |
 | `compiler` | VLM config / `null` | `null` | Dedicated Rule compiler |
 | `compiler_context_window` | `0` or integer `>= 2048` | `0` | Compiler context window; `0` auto-detects with a conservative fallback |
@@ -185,6 +187,8 @@ Optional models and lifecycle settings for compiled Rules:
 Rule compilation always calls the dedicated compiler, or the account VLM fallback,
 with `thinking=true`, overriding its configured default. Use a model that supports
 thinking mode, or compilation may fail.
+
+Each compile request can override this setting. See the [Rules API](../api/26-rules.md#rule_compile) for the request field and `result.source_limits` report.
 
 #### `rules.jev_rule_matcher`
 
