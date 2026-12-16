@@ -14,6 +14,7 @@ from openviking.service.fs_service import FSService
 from openviking.service.rule_jev import RuleJevScore
 from openviking.service.rule_service import (
     MAX_SOURCE_CHARS,
+    MAX_SOURCE_FILES,
     RULE_SCHEMA,
     SCENARIO_SCHEMA,
     RuleCompilePlan,
@@ -29,6 +30,7 @@ from openviking.service.rule_service import (
     _render_markdown,
     _render_rules,
 )
+from openviking.service.rule_source_limits import SourceLimits
 from openviking.service.task_tracker import (
     TaskRecord,
     TaskStatus,
@@ -1364,14 +1366,16 @@ async def test_collect_sources_uses_shared_add_resource_ingestion(monkeypatch):
     )
     service = RuleService()
     service.set_dependencies(
-        fs=SimpleNamespace(),
+        fs=SimpleNamespace(
+            stat=AsyncMock(return_value={"isDir": False}),
+            read_visible=AsyncMock(return_value="parsed rules"),
+        ),
         resources=SimpleNamespace(add_resource=AsyncMock()),
         search=SimpleNamespace(),
         vlm_resolver=SimpleNamespace(),
         rules_config=None,
         config=SimpleNamespace(),
     )
-    monkeypatch.setattr(service, "_read_source", AsyncMock(return_value="parsed rules"))
     request = RuleCompileRequest(
         sources=[
             {
@@ -1381,9 +1385,9 @@ async def test_collect_sources_uses_shared_add_resource_ingestion(monkeypatch):
         ]
     )
 
-    text, uris = await service._collect_sources(request, _ctx())
+    text, uris = await service._collect_sources(request, _ctx(), SourceLimits())
 
-    assert text == "parsed rules"
+    assert text == f"## Source: {uris[0]}\nparsed rules"
     assert uris == ["viking://user/alice/resources/team-rules"]
     add_request = ingest.await_args.args[0]
     assert isinstance(add_request, AddResourceRequest)
@@ -1419,14 +1423,16 @@ async def test_collect_sources_waits_for_declared_connector(monkeypatch):
     monkeypatch.setattr("openviking.service.rule_service.get_task_tracker", lambda: tracker)
     service = RuleService()
     service.set_dependencies(
-        fs=SimpleNamespace(),
+        fs=SimpleNamespace(
+            stat=AsyncMock(return_value={"isDir": False}),
+            read_visible=AsyncMock(return_value="parsed rules"),
+        ),
         resources=SimpleNamespace(add_resource=AsyncMock()),
         search=SimpleNamespace(),
         vlm_resolver=SimpleNamespace(),
         rules_config=None,
         config=SimpleNamespace(),
     )
-    monkeypatch.setattr(service, "_read_source", AsyncMock(return_value="parsed rules"))
     request = RuleCompileRequest(
         sources=[
             {
@@ -1442,9 +1448,9 @@ async def test_collect_sources_waits_for_declared_connector(monkeypatch):
         ]
     )
 
-    text, uris = await service._collect_sources(request, _ctx())
+    text, uris = await service._collect_sources(request, _ctx(), SourceLimits())
 
-    assert text == "parsed rules"
+    assert text == f"## Source: {uris[0]}\nparsed rules"
     assert uris == ["viking://user/alice/resources/team-rules"]
     added = ingest.await_args.args[0]
     assert added.path == "space:home"
@@ -1508,7 +1514,7 @@ async def test_collect_sources_surfaces_declared_connector_failure(monkeypatch):
     )
 
     with pytest.raises(ProcessingError, match="source unavailable"):
-        await service._collect_sources(request, _ctx())
+        await service._collect_sources(request, _ctx(), SourceLimits())
 
 
 @pytest.mark.asyncio
@@ -1539,7 +1545,7 @@ async def test_collect_sources_rejects_obvious_multimodal_inputs_before_ingestio
     )
 
     with pytest.raises(InvalidArgumentError, match="multimodal"):
-        await service._collect_sources(RuleCompileRequest(sources=[source]), _ctx())
+        await service._collect_sources(RuleCompileRequest(sources=[source]), _ctx(), SourceLimits())
 
     ingest.assert_not_awaited()
 
@@ -1560,21 +1566,24 @@ async def test_collect_sources_allows_archive_and_git_inputs(monkeypatch, path):
     )
     service = RuleService()
     service.set_dependencies(
-        fs=SimpleNamespace(),
+        fs=SimpleNamespace(
+            stat=AsyncMock(return_value={"isDir": False}),
+            read_visible=AsyncMock(return_value="parsed rules"),
+        ),
         resources=SimpleNamespace(),
         search=SimpleNamespace(),
         vlm_resolver=SimpleNamespace(),
         rules_config=None,
         config=SimpleNamespace(),
     )
-    monkeypatch.setattr(service, "_read_source", AsyncMock(return_value="parsed rules"))
 
-    text, _ = await service._collect_sources(
+    text, uris = await service._collect_sources(
         RuleCompileRequest(sources=[{"path": path}]),
         _ctx(),
+        SourceLimits(),
     )
 
-    assert text == "parsed rules"
+    assert text == f"## Source: {uris[0]}\nparsed rules"
     assert ingest.await_args.kwargs["wait"] is True
 
 
@@ -1593,7 +1602,9 @@ async def test_collect_sources_rejects_empty_resource_reference(tmp_path):
     )
 
     with pytest.raises(InvalidArgumentError, match=f"readable text.*{uri}"):
-        await rules._collect_sources(RuleCompileRequest(sources=[{"resource_uri": uri}]), ctx)
+        await rules._collect_sources(
+            RuleCompileRequest(sources=[{"resource_uri": uri}]), ctx, SourceLimits()
+        )
 
 
 @pytest.mark.asyncio
@@ -1613,18 +1624,27 @@ async def test_collect_sources_validates_sources_after_text_budget_is_exhausted(
     )
 
     text, uris = await rules._collect_sources(
-        RuleCompileRequest(sources=[{"resource_uri": large_uri}]), ctx
+        RuleCompileRequest(sources=[{"resource_uri": large_uri}]), ctx, SourceLimits()
     )
     assert len(text) == MAX_SOURCE_CHARS
     assert uris == [large_uri]
 
+    limits = SourceLimits()
     with pytest.raises(InvalidArgumentError, match=f"readable text.*{invalid_uri}"):
         await rules._collect_sources(
             RuleCompileRequest(
                 sources=[{"resource_uri": large_uri}, {"resource_uri": invalid_uri}]
             ),
             ctx,
+            limits,
         )
+    assert limits.cut == [
+        {
+            "uri": large_uri,
+            "kept_chars": MAX_SOURCE_CHARS,
+            "total_chars": MAX_SOURCE_CHARS + len(f"## Source: {large_uri}\n"),
+        }
+    ]
 
 
 @pytest.mark.asyncio
@@ -1643,12 +1663,133 @@ async def test_read_source_keeps_text_from_mixed_directory(tmp_path):
         vlm_resolver=None,
     )
 
+    limits = SourceLimits()
     text, uris = await rules._collect_sources(
-        RuleCompileRequest(sources=[{"resource_uri": root}]), ctx
+        RuleCompileRequest(sources=[{"resource_uri": root}]), ctx, limits
     )
 
     assert uris == [root]
     assert text == f"## Source: {text_uri}\nAlways confirm destructive operations."
+    assert not limits.limited
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [0, 1])
+async def test_collect_sources_reports_only_real_directory_overflow(tmp_path, extra):
+    ctx = _ctx()
+    root = "viking://resources/policy"
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    for index in range(MAX_SOURCE_FILES + extra):
+        await viking_fs.write_file(f"{root}/{index:03}.md", "Rule text.", ctx=ctx)
+    rules = RuleService()
+    rules.set_dependencies(
+        fs=FSService(viking_fs=viking_fs),
+        resources=SimpleNamespace(),
+        search=SimpleNamespace(),
+        vlm_resolver=None,
+    )
+    limits = SourceLimits()
+    text, uris = await rules._collect_sources(
+        RuleCompileRequest(sources=[{"resource_uri": root}]), ctx, limits
+    )
+
+    assert uris == [root]
+    assert text.count("Rule text.") == MAX_SOURCE_FILES
+    assert limits.to_dict() == {
+        "limited": bool(extra),
+        "cut": [],
+        "skipped": [],
+        "directories": [{"uri": root, "limit": MAX_SOURCE_FILES}] if extra else [],
+        "unreadable": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_compile_fails_when_a_child_cannot_be_read_after_exact_budget(tmp_path, monkeypatch):
+    ctx = _ctx()
+    root = "viking://resources/policy"
+    first = f"{root}/a.md"
+    unreadable = f"{root}/b.md"
+    content = "Record decisions."
+    budget = len(f"## Source: {first}\n{content}")
+    monkeypatch.setattr("openviking.service.rule_service.MAX_SOURCE_CHARS", budget)
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(first, content, ctx=ctx)
+    await viking_fs.write_file(unreadable, content, ctx=ctx)
+    fs = FSService(viking_fs=viking_fs)
+    read_visible = fs.read_visible
+
+    async def read_with_failure(uri, ctx):
+        if uri == unreadable:
+            raise ProcessingError("Source read failed")
+        return await read_visible(uri, ctx)
+
+    monkeypatch.setattr(fs, "read_visible", read_with_failure)
+    rules = RuleService()
+    rules.set_dependencies(
+        fs=fs,
+        resources=SimpleNamespace(),
+        search=SimpleNamespace(),
+        vlm_resolver=None,
+        rules_config=RulesConfig(on_source_limit="fail"),
+    )
+    request = RuleCompileRequest(sources=[{"resource_uri": root}])
+    warn_limits = SourceLimits()
+    text, uris = await rules._collect_sources(request, ctx, warn_limits)
+    assert text == f"## Source: {first}\n{content}"
+    assert uris == [root]
+    assert warn_limits.unreadable == [unreadable]
+
+    limits = SourceLimits()
+    with pytest.raises(InvalidArgumentError, match="source limits exceeded"):
+        await rules._compile(request, ctx=ctx, task_id="rul_unreadable", source_limits=limits)
+
+    assert limits.to_dict() == {
+        "limited": True,
+        "cut": [],
+        "skipped": [],
+        "directories": [],
+        "unreadable": [unreadable],
+    }
+
+
+@pytest.mark.asyncio
+async def test_collect_sources_reports_combined_limits_without_changing_kept_text(tmp_path):
+    ctx = _ctx()
+    first = "viking://resources/first.md"
+    root = "viking://resources/policy"
+    later = "viking://resources/later.md"
+    first_chunk = f"## Source: {first}\nStart."
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(first, "Start.", ctx=ctx)
+    for index in range(MAX_SOURCE_FILES + 1):
+        content = "é" * MAX_SOURCE_CHARS if index == 0 else "Rule text."
+        await viking_fs.write_file(f"{root}/{index:03}.md", content, ctx=ctx)
+    await viking_fs.write_file(later, "Further rules.", ctx=ctx)
+    rules = RuleService()
+    rules.set_dependencies(
+        fs=FSService(viking_fs=viking_fs),
+        resources=SimpleNamespace(),
+        search=SimpleNamespace(),
+        vlm_resolver=None,
+    )
+    limits = SourceLimits()
+    text, uris = await rules._collect_sources(
+        RuleCompileRequest(sources=[{"resource_uri": uri} for uri in (first, root, later)]),
+        ctx,
+        limits,
+    )
+
+    assert uris == [first, root, later]
+    child = f"{root}/000.md"
+    head = f"## Source: {child}\n"
+    kept = MAX_SOURCE_CHARS - len(first_chunk)
+    assert text == first_chunk + "\n\n" + head + "é" * (kept - len(head))
+    assert limits.cut == [
+        {"uri": child, "kept_chars": kept, "total_chars": MAX_SOURCE_CHARS + len(head)}
+    ]
+    assert limits.skipped == [f"{root}/{i:03}.md" for i in range(1, MAX_SOURCE_FILES)] + [later]
+    assert limits.directories == [{"uri": root, "limit": MAX_SOURCE_FILES}]
 
 
 def test_compile_plan_rejects_evidence_not_present_in_input():
@@ -2203,6 +2344,13 @@ async def test_compile_batches_sequentially_and_writes_once(monkeypatch):
 
     assert result["batch_count"] == calls
     assert calls > 1
+    assert result["source_limits"] == {
+        "limited": False,
+        "cut": [],
+        "skipped": [],
+        "directories": [],
+        "unreadable": [],
+    }
     assert result["operations"][0]["operation"] == "NEW"
     assert all(item["operation"] == "NOOP" for item in result["operations"][1:])
     assert len(result["written_uris"]) == 2

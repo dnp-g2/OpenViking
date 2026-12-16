@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0
 """Model configuration for rule compilation and applicability matching."""
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -13,6 +13,10 @@ from .vlm_config import VLMConfig
 class RulesConfig(BaseModel):
     """Models dedicated to the rules module."""
 
+    on_source_limit: Literal["warn", "fail"] = Field(
+        default="warn",
+        description="Report source limits and continue, or fail before compiling rules",
+    )
     archived_retention_days: int = Field(
         default=30,
         ge=1,

@@ -24,6 +24,9 @@ POST /api/v1/rules/compile
 | --- | --- | --- | --- | --- |
 | `instruction` | string | At least one of this or `sources` | `null` | Rule text or explicit change instructions; at most 64,000 characters. Without sources, it must remain non-empty after trimming |
 | `sources` | array | At least one of this or `instruction` | `[]` | At most 16 sources; use `options["sources"]` in the Python SDK |
+| `on_source_limit` | `warn` or `fail` | No | Server setting | Override [`rules.on_source_limit`](../configuration/01-server.md#rules) for this compile. In Python, use `options={"on_source_limit": "fail"}` |
+
+`warn` continues with the available text and reports any limits. `fail` stops before rule recall, model calls, or rule writes if the report shows a limit. The server checks limits after source collection, so it may already have ingested new sources.
 
 Each HTTP source uses one of these forms:
 
@@ -103,11 +106,24 @@ Receiving a task does not mean compilation has completed. Poll the [Tasks API](.
 | --- | --- | --- |
 | `rules_root` | string | Current user's rule library URI |
 | `source_uris` | array | Source resource URIs; can be empty for inline text |
+| `source_limits` | object | Source limit report. A failed compile also includes this report in `task.result` |
 | `plan_reason` | string | Explanation of the compilation plan |
 | `batch_count` | integer | Number of input compilation batches |
 | `operations` | array | Actual mutations or reasons for no write; fields depend on operation type |
 | `written_uris` | array | Rule and Scenario URIs written |
 | `write_result` | object | Batch write result; writes can include a separate `task_id` for index processing |
+
+`task.result.source_limits` contains:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `limited` | boolean | `true` if any list below has entries. All lists are empty for an instruction-only compile |
+| `cut` | array | One `{uri, kept_chars, total_chars}` object per file whose formatted text was cut |
+| `skipped` | array | URIs of sources or files skipped after the character budget ran out |
+| `directories` | array | One `{uri, limit}` object per capped directory listing |
+| `unreadable` | array | URIs of listed children whose read failed after the character budget ran out |
+
+The source text budget is 128,000 characters. Each file's count includes its generated source header. The blank lines that join file chunks inside a directory do not count while cutting that directory's text. The joined directory text, including those separators, uses the budget available to later sources. Blank lines between top-level sources do not count. The directory cap is 128 listing entries per source, including subdirectories.
 
 Example completed task result, omitting other task fields and write statistics:
 
@@ -121,6 +137,13 @@ Example completed task result, omitting other task fields and write statistics:
     "result": {
       "rules_root": "viking://user/alice/memories/rules",
       "source_uris": [],
+      "source_limits": {
+        "limited": false,
+        "cut": [],
+        "skipped": [],
+        "directories": [],
+        "unreadable": []
+      },
       "plan_reason": "Create the project license requirement.",
       "batch_count": 1,
       "operations": [
@@ -141,7 +164,7 @@ Example completed task result, omitting other task fields and write statistics:
 }
 ```
 
-Inspect the actual operations and generated content, then wait for `write_result.task_id` before searching. Invalid request structures or lengths return HTTP 422. Background parsing, model, or validation failures appear in the task's `error`; compilation failures carry `RULE_COMPILE_FAILED`.
+Inspect the actual operations and generated content, then wait for `write_result.task_id` before searching. Invalid request structures or lengths return HTTP 400. Background parsing, model, or validation failures appear in the task's `error`; compilation failures carry `RULE_COMPILE_FAILED`.
 
 ---
 
@@ -228,7 +251,7 @@ Even with no matches, `rendered` contains the application protocol and an empty-
 
 When Jev is unconfigured or judgment fails, affected candidates pass through. Failed Rule judgment returns `judge="pass"`, `probability=1.0`, and `warning`; the score is not an estimated probability. Scenario judgment warnings appear in `scenario_selection`. Agents must check every rule's conditions and exceptions.
 
-Blank context, overlong text, an out-of-range threshold, or extra parameters return HTTP 422. Failures reading Rule files can fail the request; handle interface errors without treating them as an empty rule set. See [API conventions](./01-overview.md) for authentication and general error formats.
+Blank context, overlong text, an out-of-range threshold, or extra parameters return HTTP 400. Failures reading Rule files can fail the request; handle interface errors without treating them as an empty rule set. See [API conventions](./01-overview.md) for authentication and general error formats.
 
 ## Related documentation
 

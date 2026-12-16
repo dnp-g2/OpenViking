@@ -1,11 +1,43 @@
 # Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
-from openviking_sdk import AsyncHTTPClient
+from openviking_sdk import AsyncHTTPClient, SyncHTTPClient
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_type", [AsyncHTTPClient, SyncHTTPClient])
+@pytest.mark.parametrize("policy", [None, "warn", "fail"])
+async def test_rule_compile_source_limit_option(client_type, policy):
+    expected = {"instruction": "Record decisions.", "sources": []}
+    options = None if policy is None else {"on_source_limit": policy}
+    if policy is not None:
+        expected["on_source_limit"] = policy
+
+    def handle(request):
+        assert request.method == "POST"
+        assert request.url.path == "/api/v1/rules/compile"
+        assert json.loads(request.content) == expected
+        return httpx.Response(202, json={"status": "ok", "result": {"task_id": "rul_123"}})
+
+    client = client_type(url="http://localhost:1933")
+    async_client = client if client_type is AsyncHTTPClient else client._async_client
+    async_client._http = httpx.AsyncClient(
+        base_url="http://localhost:1933", transport=httpx.MockTransport(handle)
+    )
+    try:
+        result = client.rule_compile("Record decisions.", options=options)
+        if inspect.isawaitable(result):
+            result = await result
+        assert result == {"task_id": "rul_123"}
+    finally:
+        await async_client.close()
 
 
 @pytest.mark.asyncio

@@ -24,6 +24,9 @@ POST /api/v1/rules/compile
 | --- | --- | --- | --- | --- |
 | `instruction` | string | 与 `sources` 至少提供一项 | `null` | 规则文本或明确的变更要求；最多 64,000 字符。没有来源时，去除首尾空白后必须非空 |
 | `sources` | array | 与 `instruction` 至少提供一项 | `[]` | 最多 16 个来源；Python SDK 放在 `options["sources"]` 中 |
+| `on_source_limit` | `warn` 或 `fail` | 否 | 服务端设置 | 覆盖本次编译的 [`rules.on_source_limit`](../configuration/01-server.md#rules)。Python SDK 使用 `options={"on_source_limit": "fail"}` |
+
+`warn` 使用可用文本继续编译，并报告触发的限制。触发限制时，`fail` 会在召回规则、调用模型或写入规则之前停止。服务端在收集来源后检查限制，因此此时可能已经导入新来源。
 
 每个 HTTP 来源只能使用以下一种形式：
 
@@ -103,11 +106,24 @@ HTTP 返回 **202 Accepted** 和后台任务记录。Python SDK 返回外层 `re
 | --- | --- | --- |
 | `rules_root` | string | 当前用户规则库 URI |
 | `source_uris` | array | 本次来源资源 URI；纯文本输入时可为空 |
+| `source_limits` | object | 来源限制报告。编译失败时，`task.result` 也包含此报告 |
 | `plan_reason` | string | 编译计划说明 |
 | `batch_count` | integer | 输入编译批次数 |
 | `operations` | array | 实际变更或未写入原因；字段随操作类型变化 |
 | `written_uris` | array | 本次写入的 Rule 和 Scenario URI |
 | `write_result` | object | 批量写入结果；有写入时可包含独立 `task_id`，用于跟踪索引处理 |
+
+`task.result.source_limits` 包含以下字段：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `limited` | boolean | 下列任一列表非空时为 `true`。仅提供指令时，所有列表均为空 |
+| `cut` | array | 每个被截断的文件对应一个 `{uri, kept_chars, total_chars}` 对象 |
+| `skipped` | array | 字符预算用完后跳过的来源或文件 URI |
+| `directories` | array | 每个达到列出上限的目录对应一个 `{uri, limit}` 对象 |
+| `unreadable` | array | 字符预算用完后读取失败的目录条目 URI |
+
+来源文本的预算为 128,000 字符。每个文件的计数包含生成的来源标题。截断目录文本时，连接文件片段的空行不计入该目录的字符预算。合并后的目录文本（含这些空行）会占用后续来源的预算。顶层来源之间的空行不计入预算。每个目录来源最多列出 128 个条目，包括子目录。
 
 任务完成结果示例（省略任务对象的其他字段及写入统计）：
 
@@ -121,6 +137,13 @@ HTTP 返回 **202 Accepted** 和后台任务记录。Python SDK 返回外层 `re
     "result": {
       "rules_root": "viking://user/alice/memories/rules",
       "source_uris": [],
+      "source_limits": {
+        "limited": false,
+        "cut": [],
+        "skipped": [],
+        "directories": [],
+        "unreadable": []
+      },
       "plan_reason": "创建项目许可证要求。",
       "batch_count": 1,
       "operations": [
@@ -141,7 +164,7 @@ HTTP 返回 **202 Accepted** 和后台任务记录。Python SDK 返回外层 `re
 }
 ```
 
-先检查实际操作和生成内容，再等待 `write_result.task_id` 对应任务完成后检索。请求结构或长度不合法返回 HTTP 422；后台解析、模型或校验失败记录在任务 `error` 中，规则编译失败以 `RULE_COMPILE_FAILED` 标识。
+先检查实际操作和生成内容，再等待 `write_result.task_id` 对应任务完成后检索。请求结构或长度不合法返回 HTTP 400；后台解析、模型或校验失败记录在任务 `error` 中，规则编译失败以 `RULE_COMPILE_FAILED` 标识。
 
 ---
 
@@ -228,7 +251,7 @@ HTTP 返回 **200 OK** 和结果包；Python SDK 直接返回外层 `result`。
 
 Jev 未配置或判断失败时，受影响候选放行。Rule 判断失败返回 `judge="pass"`、`probability=1.0` 和 `warning`；分数不是估算概率。Scenario 判断异常的提示位于 `scenario_selection`。Agent 必须逐条检查适用条件与例外。
 
-空白上下文、超长文本、阈值越界或多余参数返回 HTTP 422。Rule 文件读取失败可能使请求失败；调用方应处理接口错误，不能视为无规则。通用认证和错误格式见[API 总览](./01-overview.md)。
+空白上下文、超长文本、阈值越界或多余参数返回 HTTP 400。Rule 文件读取失败可能使请求失败；调用方应处理接口错误，不能视为无规则。通用认证和错误格式见[API 总览](./01-overview.md)。
 
 ## 相关文档
 
