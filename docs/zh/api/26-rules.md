@@ -164,7 +164,7 @@ HTTP 返回 **202 Accepted** 和后台任务记录。Python SDK 返回外层 `re
 }
 ```
 
-先检查实际操作和生成内容，再等待 `write_result.task_id` 对应任务完成后检索。请求结构或长度不合法返回 HTTP 422；后台解析、模型或校验失败记录在任务 `error` 中，规则编译失败以 `RULE_COMPILE_FAILED` 标识。
+先检查实际操作和生成内容，再等待 `write_result.task_id` 对应任务完成后检索。请求结构或长度不合法返回 HTTP 400；后台解析、模型或校验失败记录在任务 `error` 中，规则编译失败以 `RULE_COMPILE_FAILED` 标识。
 
 ---
 
@@ -251,7 +251,7 @@ HTTP 返回 **200 OK** 和结果包；Python SDK 直接返回外层 `result`。
 
 Jev 未配置或判断失败时，受影响候选放行。Rule 判断失败返回 `judge="pass"`、`probability=1.0` 和 `warning`；分数不是估算概率。Scenario 判断异常的提示位于 `scenario_selection`。Agent 必须逐条检查适用条件与例外。
 
-空白上下文、超长文本、阈值越界或多余参数返回 HTTP 422。Rule 文件读取失败可能使请求失败；调用方应处理接口错误，不能视为无规则。通用认证和错误格式见[API 总览](./01-overview.md)。
+空白上下文、超长文本、阈值越界或多余参数返回 HTTP 400。Rule 文件读取失败可能使请求失败；调用方应处理接口错误，不能视为无规则。通用认证和错误格式见[API 总览](./01-overview.md)。
 
 ## 相关文档
 
