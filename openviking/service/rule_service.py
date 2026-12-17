@@ -2158,12 +2158,26 @@ failed_quotations:
                 raise ValueError("duplicate JSON key")
             return result
 
+        def reject_constant(value: str) -> None:
+            raise ValueError(f"not a JSON constant: {value}")
+
         content = getattr(response, "content", response)
+        decoder = json.JSONDecoder(object_pairs_hook=unique_keys, parse_constant=reject_constant)
         try:
             # Unlike a full plan, repaired JSON could turn a malformed patch into a valid edit.
             if not isinstance(content, str):
                 raise ValueError("missing answer text")
-            parsed = json.loads(content, object_pairs_hook=unique_keys)
+            try:
+                parsed = decoder.decode(content)
+            except ValueError:
+                fences = list(re.finditer(r"^[ \t]*```[^\r\n]*", content, re.MULTILINE))
+                if (
+                    len(fences) != 2
+                    or fences[0][0].strip() not in {"```", "```json"}
+                    or fences[-1][0].strip() != "```"
+                ):
+                    raise
+                parsed = decoder.decode(content[fences[0].end() : fences[-1].start()])
         except (ValueError, RecursionError):
             return (
                 list(mutations),

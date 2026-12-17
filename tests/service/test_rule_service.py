@@ -2872,6 +2872,61 @@ async def test_bad_corrections_change_nothing(bad_answer):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prefix,language,quote",
+    [
+        pytest.param("", "json", "Keep logs.", id="json-fence"),
+        pytest.param("", "", "Keep logs.", id="bare-fence"),
+        pytest.param("Here is the correction.\n", "json", "Keep logs.", id="intro"),
+        pytest.param("", "json", "Keep these lines:\n```\nlogs\n```", id="backticks-in-quote"),
+    ],
+)
+async def test_quote_correction_accepts_one_fenced_json_block(prefix, language, quote):
+    first = {"mutations": [_uncertain("Wrong quote.", reason="Keep this reason.")]}
+    reply = f"{prefix}```{language}\n{json.dumps(_quote_reply(quote))}\n```"
+    complete = _answer_model(first, reply)
+    plan = await _build_with_answers(complete, source=quote)
+    expected = RuleCompilePlan.model_validate(first)
+    expected.mutations[0].evidence_spans = [quote]
+    assert plan == expected and complete.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(
+            '```json\n{"corrections":[{"id":1,"quote":"exact"}]}\n```\n```\n{}\n```',
+            id="two-blocks",
+        ),
+        pytest.param(
+            '```json\n{"corrections":[{"id":2,"id":1,"quote":"exact"}]}\n```', id="duplicate-key"
+        ),
+        pytest.param('```json\n{"corrections":[{"id":1,"quote":"exact"}]}', id="unclosed"),
+        pytest.param(
+            '```json\n{"corrections":[{"id":1,"quote":"exact"}],}\n```', id="trailing-comma"
+        ),
+        pytest.param(
+            '```json\n{"corrections":[{"id":1,"quote":"exact"}],"mutations":[]}\n```',
+            id="extra-key",
+        ),
+        pytest.param(
+            '```json\n{"corrections":[{"id":1,"quote":"exact"},{"id":NaN,"quote":"exact"}]}\n```',
+            id="non-json-number",
+        ),
+    ],
+)
+async def test_invalid_fenced_quote_reply_leaves_plan_unchanged(reply):
+    first = {"mutations": [_uncertain("wrong", reason="Keep this reason.")]}
+    complete = _answer_model(first, reply, _quote_reply("fallback"))
+    plan = await _build_with_answers(complete, source="exact fallback")
+    expected = RuleCompilePlan.model_validate(first)
+    expected.mutations[0].evidence_spans = ["fallback"]
+    assert complete.await_count == 3 and plan == expected
+    assert _quote_items(complete, 1) == _quote_items(complete, 2)
+
+
+@pytest.mark.asyncio
 async def test_no_supporting_quote_uses_the_full_correction():
     first = {"reason": "keep", "mutations": [_uncertain("Store logs now.", "wrong")]}
     reply = _quote_reply("Store logs\nnow.", None)
