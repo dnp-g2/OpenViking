@@ -107,11 +107,20 @@ Receiving a task does not mean compilation has completed. Poll the [Tasks API](.
 | `rules_root` | string | Current user's rule library URI |
 | `source_uris` | array | Source resource URIs; can be empty for inline text |
 | `source_limits` | object | Source limit report. A failed compile also includes this report in `task.result` |
+| `corrections` | object | Compiler attempts and repaired quotes. A failed compile also includes this report in `task.result` |
 | `plan_reason` | string | Explanation of the compilation plan |
 | `batch_count` | integer | Number of input compilation batches |
 | `operations` | array | Actual mutations or reasons for no write; fields depend on operation type |
 | `written_uris` | array | Rule and Scenario URIs written |
 | `write_result` | object | Batch write result; writes can include a separate `task_id` for index processing |
+
+`task.result.corrections` contains:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `model_calls` | integer | Number of compiler calls, including corrections and failed calls |
+| `attempts` | array | One entry per call: `batch`, `attempt`, `mode`, `seconds`, `response_chars`, and `problems` (each with `index`, `rule`, and `kind`). Batch and attempt numbers start at 1; mutation positions start at 0. If a call fails before it returns an answer, the entry includes `error_type` |
+| `repaired_quotes` | array | One entry per repair: `batch`, `attempt`, `index`, `rule`, `field`, `original`, and `used`. `used` is exact text from the input. This array can include repairs in rejected answers |
 
 `task.result.source_limits` contains:
 

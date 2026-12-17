@@ -1,8 +1,10 @@
 import json
+import logging
 
 import pytest
 import yaml
 
+from openviking.observability.log_safety import safe_log_fields
 from openviking.server.identity import RequestContext, Role
 from openviking.service.rule_service import RULE_SCHEMA, SCENARIO_SCHEMA
 from openviking_cli.session.user_id import UserIdentifier
@@ -220,3 +222,146 @@ async def test_rule_compile_route_runs_with_real_task_tracker(client, app, monke
     assert rule_text in matched["content"]
     assert result["delivery"]["rule_count"] == 1
     assert rule_text in result["rendered"]
+
+
+@pytest.mark.asyncio
+async def test_task_api_includes_compile_report_before_any_model_call(client, service, monkeypatch):
+    ctx = RequestContext(user=UserIdentifier.the_default_user(), role=Role.ROOT)
+    uri = "viking://resources/retention-policy.md"
+    await service.viking_fs.write_file(uri, "Keep backup copies for a year.", ctx=ctx)
+    monkeypatch.setattr("openviking.service.rule_service.MAX_SOURCE_CHARS", 10)
+    response = await client.post(
+        "/api/v1/rules/compile",
+        json={
+            "sources": [{"resource_uri": uri}],
+            "on_source_limit": "fail",
+        },
+    )
+    assert response.status_code == 202, response.text
+    task = await _wait_task_terminal(client, response.json()["result"]["task_id"])
+    assert task["status"] == "failed"
+    assert task["result"]["corrections"] == {
+        "model_calls": 0,
+        "attempts": [],
+        "repaired_quotes": [],
+    }
+
+
+async def _run_compile_with_answers(client, monkeypatch, answers):
+    remaining = iter(answers)
+
+    async def complete(_vlm, **kwargs):
+        answer = next(remaining)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(VLMConfig, "get_completion_async", complete)
+    response = await client.post(
+        "/api/v1/rules/compile", json={"instruction": "Keep secret-marker\nfor review."}
+    )
+    assert response.status_code == 202, response.text
+    return await _wait_task_terminal(client, response.json()["result"]["task_id"])
+
+
+def _answer_with_quote(quote):
+    return json.dumps({"mutations": [{"operation": "UNCERTAIN", "evidence_spans": [quote]}]})
+
+
+@pytest.mark.asyncio
+async def test_task_result_reports_each_model_answer(client, monkeypatch):
+    answers = [
+        _answer_with_quote("invented-marker"),
+        _answer_with_quote("Keep secret-marker for review."),
+    ]
+    task = await _run_compile_with_answers(client, monkeypatch, answers)
+    assert task["status"] == "completed"
+    report = task["result"]["corrections"]
+    assert report["model_calls"] == 2
+    first, second = report["attempts"]
+    assert first["problems"] == [{"index": 0, "rule": "", "kind": "quote_not_found"}]
+    assert second["problems"] == []
+    for number, (attempt, answer) in enumerate(zip(report["attempts"], answers, strict=False), 1):
+        assert (attempt["batch"], attempt["attempt"], attempt["mode"]) == (1, number, "full")
+        assert attempt["response_chars"] == len(answer)
+        assert attempt["seconds"] >= 0
+    assert report["repaired_quotes"] == [
+        {
+            "batch": 1,
+            "attempt": 2,
+            "index": 0,
+            "rule": "",
+            "field": "evidence_spans",
+            "original": "Keep secret-marker for review.",
+            "used": "Keep secret-marker\nfor review.",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_failed_task_keeps_the_correction_report(client, monkeypatch):
+    mixed = json.dumps(
+        {
+            "mutations": [
+                {
+                    "operation": "UNCERTAIN",
+                    "evidence_spans": ["Keep secret-marker for review.", "invented-marker"],
+                }
+            ]
+        }
+    )
+    task = await _run_compile_with_answers(client, monkeypatch, [mixed] * 3)
+    assert task["status"] == "failed"
+    report = task["result"]["corrections"]
+    assert report["model_calls"] == len(report["attempts"]) == len(report["repaired_quotes"]) == 3
+    assert all(
+        attempt["problems"][0]["kind"] == "quote_not_found" for attempt in report["attempts"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_correction_log_has_no_document_text(client, monkeypatch, caplog):
+    logger = logging.getLogger("openviking.service.rule_service")
+    monkeypatch.setattr(logger, "propagate", False)
+    monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
+    caplog.set_level(logging.INFO, logger=logger.name)
+    task = await _run_compile_with_answers(
+        client, monkeypatch, [_answer_with_quote("invented-marker")] * 3
+    )
+    assert task["status"] == "failed"
+    records = [r for r in caplog.records if r.getMessage() == "Rule compile answer checked"]
+    assert len(records) == 3
+    for attempt, record in enumerate(records, 1):
+        fields = safe_log_fields(vars(record))
+        assert fields == {
+            **fields,
+            "task_id": task["task_id"],
+            "batch": 1,
+            "attempt": attempt,
+            "mode": "full",
+            "problem_count": 1,
+            "problem_kinds": "quote_not_found:1",
+            "repaired_quote_count": 0,
+        }
+        assert fields["seconds"] >= 0 and fields["response_chars"] > 0
+        assert record.levelno == logging.WARNING
+    assert "secret-marker" not in caplog.text
+    assert "invented-marker" not in caplog.text
+    assert all(
+        "secret-marker" not in str(vars(r)) and "invented-marker" not in str(vars(r))
+        for r in caplog.records
+        if r.name == logger.name
+    )
+
+
+@pytest.mark.asyncio
+async def test_model_error_is_counted_in_failed_task(client, monkeypatch):
+    task = await _run_compile_with_answers(
+        client, monkeypatch, [RuntimeError("provider unavailable")]
+    )
+    assert task["status"] == "failed"
+    report = task["result"]["corrections"]
+    assert report["model_calls"] == 1
+    [attempt] = report["attempts"]
+    assert attempt["response_chars"] == 0 and attempt["seconds"] >= 0
+    assert attempt["error_type"] == "RuntimeError"

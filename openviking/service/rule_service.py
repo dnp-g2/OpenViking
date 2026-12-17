@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -36,7 +38,12 @@ from openviking.service.rule_jev import (
     RuleJevInput,
     ScenarioJevClient,
 )
-from openviking.service.rule_plan_check import PlanProblem, describe_problems, find_source_quote
+from openviking.service.rule_plan_check import (
+    CompileCorrections,
+    PlanProblem,
+    describe_problems,
+    find_source_quote,
+)
 from openviking.service.rule_source_limits import SourceLimits, SourceText, source_limit_policy
 from openviking.service.search_service import SearchService
 from openviking.service.task_domain import TaskPatch, task_failure_to_error
@@ -625,6 +632,7 @@ class RuleService:
             user_id=ctx.user.user_id,
         )
         source_limits = SourceLimits()
+        corrections = CompileCorrections()
         try:
             await tracker.start(
                 task_id,
@@ -648,6 +656,7 @@ class RuleService:
                         ctx=ctx,
                         task_id=task_id,
                         source_limits=source_limits,
+                        corrections=corrections,
                     )
             await tracker.complete(
                 task_id,
@@ -670,6 +679,7 @@ class RuleService:
                 result={
                     **(mapped_error_result(exc) or {}),
                     "source_limits": source_limits.to_dict(),
+                    "corrections": corrections.to_dict(),
                 },
             )
         finally:
@@ -682,9 +692,12 @@ class RuleService:
         ctx: RequestContext,
         task_id: str,
         source_limits: SourceLimits | None = None,
+        corrections: CompileCorrections | None = None,
     ) -> dict[str, Any]:
         if source_limits is None:
             source_limits = SourceLimits()
+        if corrections is None:
+            corrections = CompileCorrections()
         fail_on_limit = (
             source_limit_policy(
                 getattr(self._rules_config, "on_source_limit", None), request.on_source_limit
@@ -742,7 +755,7 @@ class RuleService:
         accumulated_writes: dict[str, str] = {}
         operations: list[dict[str, Any]] = []
         plan_reasons: list[str] = []
-        for batch_instruction, batch_source in batches:
+        for batch, (batch_instruction, batch_source) in enumerate(batches, 1):
             query = "\n\n".join(part for part in (batch_instruction, batch_source[:24_000]) if part)
             matches = await self._find_relevant_rules(
                 query,
@@ -782,6 +795,9 @@ class RuleService:
                 ctx=ctx,
                 vlm=compiler,
                 prompt_token_limit=prompt_token_limit,
+                corrections=corrections,
+                batch=batch,
+                task_id=task_id,
             )
             self._validate_plan_evidence(
                 plan,
@@ -845,6 +861,7 @@ class RuleService:
             "rules_root": _rules_root(ctx),
             "source_uris": source_uris,
             "source_limits": source_limits.to_dict(),
+            "corrections": corrections.to_dict(),
             "plan_reason": "\n".join(plan_reasons),
             "batch_count": len(batches),
             "operations": operations,
@@ -1900,6 +1917,9 @@ class RuleService:
         ctx: RequestContext,
         vlm: Any | None = None,
         prompt_token_limit: int | None = None,
+        corrections: CompileCorrections | None = None,
+        batch: int = 1,
+        task_id: str | None = None,
     ) -> RuleCompilePlan:
         scenario_data = [
             {
@@ -1933,11 +1953,43 @@ class RuleService:
 
         compiler = vlm or await self._compiler_vlm(ctx)
         material = "\n".join((instruction, source_text))
+        if corrections is None:
+            corrections = CompileCorrections()
         current_prompt = prompt
-        for attempt in range(MAX_COMPILE_REPAIR_ATTEMPTS + 1):
-            response = await compiler.get_completion_async(prompt=current_prompt, thinking=True)
+        for attempt in range(1, MAX_COMPILE_REPAIR_ATTEMPTS + 2):
+            started = time.monotonic()
+            try:
+                response = await compiler.get_completion_async(prompt=current_prompt, thinking=True)
+            except Exception as exc:
+                error_type = type(exc).__name__
+                seconds = time.monotonic() - started
+                corrections.add_attempt(
+                    batch=batch,
+                    attempt=attempt,
+                    seconds=seconds,
+                    response_chars=0,
+                    error_type=error_type,
+                )
+                logger.warning(
+                    "Rule compile model call failed",
+                    extra={
+                        "task_id": task_id,
+                        "batch": batch,
+                        "attempt": attempt,
+                        "mode": "full",
+                        "seconds": seconds,
+                        "response_chars": 0,
+                        "error_type": error_type,
+                    },
+                )
+                raise
+            seconds = time.monotonic() - started
+            response_text = getattr(response, "content", response)
+            response_chars = len(response_text) if isinstance(response_text, str) else 0
             header, mutations, problems = self._read_plan_answer(response)
-            self._repair_quotes(mutations, instruction=instruction, source_text=source_text)
+            repairs = self._repair_quotes(
+                mutations, instruction=instruction, source_text=source_text
+            )
             problems.extend(
                 self._collect_plan_problems(
                     mutations,
@@ -1946,10 +1998,36 @@ class RuleService:
                     instruction_text=instruction,
                 )
             )
+            corrections.add_attempt(
+                batch=batch,
+                attempt=attempt,
+                seconds=seconds,
+                response_chars=response_chars,
+                problems=problems,
+                repairs=repairs,
+            )
+            kinds = Counter(problem.kind for problem in problems)
+            log = logger.warning if problems else logger.info
+            log(
+                "Rule compile answer checked",
+                extra={
+                    "task_id": task_id,
+                    "batch": batch,
+                    "attempt": attempt,
+                    "mode": "full",
+                    "seconds": seconds,
+                    "response_chars": response_chars,
+                    "problem_count": len(problems),
+                    "problem_kinds": ",".join(
+                        f"{kind}:{count}" for kind, count in sorted(kinds.items())
+                    ),
+                    "repaired_quote_count": len(repairs),
+                },
+            )
             if not problems:
                 return RuleCompilePlan(mutations=[mutation for _, mutation in mutations], **header)
             diagnostic = describe_problems(problems)
-            if attempt >= MAX_COMPILE_REPAIR_ATTEMPTS:
+            if attempt > MAX_COMPILE_REPAIR_ATTEMPTS:
                 raise VLMFailedError(
                     "Rule compiler returned an invalid plan after "
                     f"{MAX_COMPILE_REPAIR_ATTEMPTS} repair attempts: {diagnostic}"
