@@ -4,7 +4,8 @@
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -71,3 +72,45 @@ def find_source_quote(quote: str, texts: Sequence[str]) -> str | None:
     added_pairs = all((result.count(mark) - quote.count(mark)) % 2 == 0 for mark in _MARKS)
     same_data = len(_LONE_MARK.findall(result)) == len(_LONE_MARK.findall(quote))
     return result if added_pairs and same_data else None
+
+
+@dataclass
+class CompileCorrections:
+    attempts: list[dict[str, Any]] = field(default_factory=list)
+    repaired_quotes: list[dict[str, Any]] = field(default_factory=list)
+
+    def add_attempt(
+        self,
+        *,
+        batch: int,
+        attempt: int,
+        seconds: float,
+        response_chars: int,
+        problems: Sequence[PlanProblem] = (),
+        repairs: Sequence[dict[str, Any]] = (),
+        error_type: str | None = None,
+    ) -> None:
+        row = {
+            "batch": batch,
+            "attempt": attempt,
+            "mode": "full",
+            "seconds": seconds,
+            "response_chars": response_chars,
+            "problems": [
+                {"index": problem.index, "rule": problem.rule, "kind": problem.kind}
+                for problem in problems
+            ],
+        }
+        if error_type is not None:
+            row["error_type"] = error_type
+        self.attempts.append(row)
+        self.repaired_quotes.extend(
+            {"batch": batch, "attempt": attempt, **repair} for repair in repairs
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "model_calls": len(self.attempts),
+            "attempts": list(self.attempts),
+            "repaired_quotes": list(self.repaired_quotes),
+        }
