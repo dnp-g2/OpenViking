@@ -39,9 +39,9 @@ def find_source_quote(quote: str, texts: Sequence[str]) -> str | None:
     words = quote.split()
     if not words:
         return None
-    spaced = r"\s++".join(re.escape(word) for word in words)
+    spaced = r"\s+(?!\s)".join(re.escape(word) for word in words)
     marks = rf"[{re.escape(_MARKS)}]{{0,3}}"
-    marked = r"\s++".join(
+    marked = r"\s+(?!\s)".join(
         marks + marks.join(re.escape(part) for part in re.findall(r"\w+|[^\w\s]", word)) + marks
         for word in words
     )
