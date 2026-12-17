@@ -36,7 +36,7 @@ from openviking.service.rule_jev import (
     RuleJevInput,
     ScenarioJevClient,
 )
-from openviking.service.rule_plan_check import PlanProblem, describe_problems
+from openviking.service.rule_plan_check import PlanProblem, describe_problems, find_source_quote
 from openviking.service.rule_source_limits import SourceLimits, SourceText, source_limit_policy
 from openviking.service.search_service import SearchService
 from openviking.service.task_domain import TaskPatch, task_failure_to_error
@@ -910,6 +910,49 @@ class RuleService:
                     )
                 )
         return {"reason": header.reason}, mutations, problems
+
+    @staticmethod
+    def _repair_quotes(
+        mutations: Sequence[tuple[int, RuleMutation]], *, instruction: str, source_text: str
+    ) -> list[dict[str, Any]]:
+        texts = (instruction, source_text)
+        material = "\n".join(texts)
+        repairs = []
+        for index, mutation in mutations:
+            if mutation.operation in {"ARCHIVE", "REPLACE", "PAUSE", "RESTORE"} or (
+                mutation.carried_over is not None and mutation.carried_over.dropped
+            ):
+                continue
+            name = mutation.record.name if mutation.record else ""
+
+            def repair(
+                quote: str, field: str, *, limit: int | None = None, index=index, name=name
+            ) -> str:
+                if not quote.strip() or quote in material:
+                    return quote
+                used = find_source_quote(quote, texts)
+                if used is None or used == quote or (limit is not None and len(used) > limit):
+                    return quote
+                repairs.append(
+                    {
+                        "index": index,
+                        "rule": name,
+                        "field": field,
+                        "original": quote,
+                        "used": used,
+                    }
+                )
+                return used
+
+            mutation.evidence_spans = [
+                repair(span, "evidence_spans") for span in mutation.evidence_spans
+            ]
+            quote = mutation.applicability_evidence
+            if not quote.strip().startswith("existing:") and quote.strip() not in material:
+                mutation.applicability_evidence = repair(
+                    quote, "applicability_evidence", limit=4_000
+                )
+        return repairs
 
     @staticmethod
     def _plan_evidence_problems(
@@ -1894,6 +1937,7 @@ class RuleService:
         for attempt in range(MAX_COMPILE_REPAIR_ATTEMPTS + 1):
             response = await compiler.get_completion_async(prompt=current_prompt, thinking=True)
             header, mutations, problems = self._read_plan_answer(response)
+            self._repair_quotes(mutations, instruction=instruction, source_text=source_text)
             problems.extend(
                 self._collect_plan_problems(
                     mutations,

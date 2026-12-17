@@ -2729,3 +2729,100 @@ async def test_the_model_gets_all_bad_quotes_in_one_correction():
     diagnostic = json.JSONDecoder().raw_decode(correction.split("validation_failure:\n")[1])[0]
     assert "wrong a" in diagnostic["error"]
     assert "wrong b" in diagnostic["error"]
+
+
+@pytest.mark.parametrize("operation", ["ARCHIVE", "REPLACE", "PAUSE", "RESTORE"])
+def test_quotes_that_permit_a_lifecycle_change_are_never_repaired(operation):
+    record = _record() if operation == "REPLACE" else None
+    quote = "Please change the status of rule a."
+    mutation = RuleMutation(
+        operation=operation, target_ids=["a"], record=record, evidence_spans=[quote]
+    )
+    assert (
+        RuleService._repair_quotes(
+            [(0, mutation)], instruction="Please change\nthe status of rule a.", source_text=""
+        )
+        == []
+    )
+    assert mutation.evidence_spans == [quote]
+
+
+def test_dropped_requirement_quote_is_never_repaired():
+    quote = "The old requirement no longer applies."
+    mutation = RuleMutation.model_validate(
+        {
+            "operation": "UPDATE",
+            "target_ids": ["a"],
+            "record": _record(),
+            "evidence_spans": [quote],
+            "carried_over": {
+                "existing_requirements": ["An old requirement."],
+                "dropped": [{"requirement": "An old requirement.", "user_quote": quote}],
+            },
+        }
+    )
+    assert (
+        RuleService._repair_quotes(
+            [(0, mutation)], instruction="The old requirement\nno longer applies.", source_text=""
+        )
+        == []
+    )
+    assert mutation.carried_over.dropped[0].user_quote == quote
+    assert mutation.evidence_spans == [quote]
+
+
+def test_existing_applicability_reference_is_not_repaired():
+    mutation = RuleMutation(
+        operation="UPDATE",
+        target_ids=["old-rule"],
+        record=_record(),
+        applicability_evidence="existing: old-rule",
+    )
+    assert (
+        RuleService._repair_quotes(
+            [(0, mutation)], instruction="existing:\nold-rule", source_text=""
+        )
+        == []
+    )
+    assert mutation.applicability_evidence == "existing: old-rule"
+
+
+def test_applicability_repair_respects_field_length():
+    source = "Use the backup" + "\n" * 4_000 + "for recovery."
+    mutation = RuleMutation(
+        operation="UPDATE",
+        target_ids=["a"],
+        record=_record(),
+        applicability_evidence="Use the backup for recovery.",
+    )
+    assert RuleService._repair_quotes([(0, mutation)], instruction="", source_text=source) == []
+    assert mutation.applicability_evidence == "Use the backup for recovery."
+
+
+@pytest.mark.asyncio
+async def test_a_repaired_answer_needs_no_second_model_call():
+    source_text = "Keep backups\nfor a year. Use them\nfor recovery."
+    record = _record("retain-backups")
+    answer = RuleCompilePlan(
+        mutations=[
+            RuleMutation(
+                operation="NEW",
+                record=record,
+                scenario=RuleScenarioRef(name="Backups", description="Backup policy"),
+                evidence_spans=["Keep backups for a year."],
+                applicability_evidence="Use them for recovery.",
+            )
+        ]
+    ).model_dump_json()
+    complete = AsyncMock(return_value=answer)
+    plan = await RuleService()._build_compile_plan(
+        instruction="",
+        source_text=source_text,
+        scenarios=[],
+        rules=[],
+        ctx=_ctx(),
+        vlm=SimpleNamespace(get_completion_async=complete),
+    )
+    assert complete.await_count == 1
+    assert plan.mutations[0].evidence_spans == ["Keep backups\nfor a year."]
+    assert plan.mutations[0].applicability_evidence == "Use them\nfor recovery."
