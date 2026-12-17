@@ -28,50 +28,21 @@ def describe_problems(problems: Sequence[PlanProblem]) -> str:
     return "\n".join(lines)
 
 
-MIN_MARK_REPAIR_CHARS = 20
-_MARKS = "*_`"
-_LONE_MARK = re.compile(r"""(?<![^\s"“'‘(\[])[*_]+(?=[\s"”'’)\],.;:]|$)""")
-_QUOTED_LITERAL = re.compile(r'"[^"\n]*"|“[^”\n]*”|(?<!\w)\'[^\'\n]*\'(?!\w)|‘[^’\n]*’')
-_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
-
-
-def find_source_quote(quote: str, texts: Sequence[str]) -> str | None:
+def suggest_source_quote(quote: str, texts: Sequence[str]) -> str | None:
+    """Find probable source text for a wrong quote. Never accept it as evidence."""
     words = quote.split()
     if not words:
         return None
-    spaced = r"\s+(?!\s)".join(re.escape(word) for word in words)
-    marks = rf"[{re.escape(_MARKS)}]{{0,3}}"
-    marked = r"\s+(?!\s)".join(
+    marks = r"[*_`]{0,3}"
+    pattern = r"\s+(?!\s)".join(
         marks + marks.join(re.escape(part) for part in re.findall(r"\w+|[^\w\s]", word)) + marks
         for word in words
     )
-
-    def candidates(pattern: str) -> list[str]:
-        edges = rf"[\w{re.escape(_MARKS)}]"
-        left = rf"(?<!{edges})" if re.match(edges, words[0]) else ""
-        right = rf"(?!{edges})" if re.fullmatch(edges, words[-1][-1]) else ""
-        pattern = re.compile(rf"(?={left}({pattern}){right})")
-        return [match[1] for text in texts for match in pattern.finditer(text)]
-
-    plain = candidates(spaced)
-    found = candidates(marked)
-    if len({" ".join(item.split()) for item in (*plain, *found)}) != 1:
-        return None
-    result = (plain or found)[0]
-    # Marks and spaces inside quoted literals or existing code spans can be data.
-    if _QUOTED_LITERAL.findall(result) != _QUOTED_LITERAL.findall(quote):
-        return None
-    old_code = _CODE_SPAN.findall(quote)
-    new_code = _CODE_SPAN.findall(result)
-    if (old_code and new_code != old_code) or any(body not in quote for _, body in new_code):
-        return None
-    if plain:
-        return result
-    if len("".join(words)) < MIN_MARK_REPAIR_CHARS:
-        return None
-    added_pairs = all((result.count(mark) - quote.count(mark)) % 2 == 0 for mark in _MARKS)
-    same_data = len(_LONE_MARK.findall(result)) == len(_LONE_MARK.findall(quote))
-    return result if added_pairs and same_data else None
+    left = r"(?<![\w*_`])" if re.match(r"[\w*_`]", words[0]) else ""
+    right = r"(?![\w*_`])" if re.search(r"[\w*_`]$", words[-1]) else ""
+    pattern = re.compile(rf"(?={left}({pattern}){right})")
+    found = [m[1] for text in texts for m in pattern.finditer(text)]
+    return found[0] if len({" ".join(item.split()) for item in found}) == 1 else None
 
 
 @dataclass
