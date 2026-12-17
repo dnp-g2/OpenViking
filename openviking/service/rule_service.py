@@ -42,7 +42,6 @@ from openviking.service.rule_plan_check import (
     CompileCorrections,
     PlanProblem,
     describe_problems,
-    find_source_quote,
 )
 from openviking.service.rule_source_limits import SourceLimits, SourceText, source_limit_policy
 from openviking.service.search_service import SearchService
@@ -927,49 +926,6 @@ class RuleService:
                     )
                 )
         return {"reason": header.reason}, mutations, problems
-
-    @staticmethod
-    def _repair_quotes(
-        mutations: Sequence[tuple[int, RuleMutation]], *, instruction: str, source_text: str
-    ) -> list[dict[str, Any]]:
-        texts = (instruction, source_text)
-        material = "\n".join(texts)
-        repairs = []
-        for index, mutation in mutations:
-            if mutation.operation in {"ARCHIVE", "REPLACE", "PAUSE", "RESTORE"} or (
-                mutation.carried_over is not None and mutation.carried_over.dropped
-            ):
-                continue
-            name = mutation.record.name if mutation.record else ""
-
-            def repair(
-                quote: str, field: str, *, limit: int | None = None, index=index, name=name
-            ) -> str:
-                if not quote.strip() or quote in material:
-                    return quote
-                used = find_source_quote(quote, texts)
-                if used is None or used == quote or (limit is not None and len(used) > limit):
-                    return quote
-                repairs.append(
-                    {
-                        "index": index,
-                        "rule": name,
-                        "field": field,
-                        "original": quote,
-                        "used": used,
-                    }
-                )
-                return used
-
-            mutation.evidence_spans = [
-                repair(span, "evidence_spans") for span in mutation.evidence_spans
-            ]
-            quote = mutation.applicability_evidence
-            if not quote.strip().startswith("existing:") and quote.strip() not in material:
-                mutation.applicability_evidence = repair(
-                    quote, "applicability_evidence", limit=4_000
-                )
-        return repairs
 
     @staticmethod
     def _plan_evidence_problems(
@@ -1987,9 +1943,6 @@ class RuleService:
             response_text = getattr(response, "content", response)
             response_chars = len(response_text) if isinstance(response_text, str) else 0
             header, mutations, problems = self._read_plan_answer(response)
-            repairs = self._repair_quotes(
-                mutations, instruction=instruction, source_text=source_text
-            )
             problems.extend(
                 self._collect_plan_problems(
                     mutations,
@@ -2004,7 +1957,6 @@ class RuleService:
                 seconds=seconds,
                 response_chars=response_chars,
                 problems=problems,
-                repairs=repairs,
             )
             kinds = Counter(problem.kind for problem in problems)
             log = logger.warning if problems else logger.info
@@ -2021,7 +1973,7 @@ class RuleService:
                     "problem_kinds": ",".join(
                         f"{kind}:{count}" for kind, count in sorted(kinds.items())
                     ),
-                    "repaired_quote_count": len(repairs),
+                    "repaired_quote_count": 0,
                 },
             )
             if not problems:

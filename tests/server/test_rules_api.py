@@ -272,7 +272,7 @@ def _answer_with_quote(quote):
 async def test_task_result_reports_each_model_answer(client, monkeypatch):
     answers = [
         _answer_with_quote("invented-marker"),
-        _answer_with_quote("Keep secret-marker for review."),
+        _answer_with_quote("Keep secret-marker\nfor review."),
     ]
     task = await _run_compile_with_answers(client, monkeypatch, answers)
     assert task["status"] == "completed"
@@ -285,17 +285,7 @@ async def test_task_result_reports_each_model_answer(client, monkeypatch):
         assert (attempt["batch"], attempt["attempt"], attempt["mode"]) == (1, number, "full")
         assert attempt["response_chars"] == len(answer)
         assert attempt["seconds"] >= 0
-    assert report["repaired_quotes"] == [
-        {
-            "batch": 1,
-            "attempt": 2,
-            "index": 0,
-            "rule": "",
-            "field": "evidence_spans",
-            "original": "Keep secret-marker for review.",
-            "used": "Keep secret-marker\nfor review.",
-        }
-    ]
+    assert report["repaired_quotes"] == []
 
 
 @pytest.mark.asyncio
@@ -313,7 +303,8 @@ async def test_failed_task_keeps_the_correction_report(client, monkeypatch):
     task = await _run_compile_with_answers(client, monkeypatch, [mixed] * 3)
     assert task["status"] == "failed"
     report = task["result"]["corrections"]
-    assert report["model_calls"] == len(report["attempts"]) == len(report["repaired_quotes"]) == 3
+    assert report["model_calls"] == len(report["attempts"]) == 3
+    assert report["repaired_quotes"] == []
     assert all(
         attempt["problems"][0]["kind"] == "quote_not_found" for attempt in report["attempts"]
     )
