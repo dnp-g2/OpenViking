@@ -14,6 +14,8 @@ class PlanProblem:
     rule: str
     kind: str
     detail: str
+    field: str = ""
+    position: int = 0
 
 
 def describe_problems(problems: Sequence[PlanProblem]) -> str:

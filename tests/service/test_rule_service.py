@@ -2715,6 +2715,9 @@ async def test_the_model_gets_all_bad_quotes_in_one_correction():
         json.dumps({"mutations": [{"operation": "UNCERTAIN", "evidence_spans": spans}]})
         for spans in (["wrong a", "wrong b"], ["Confirm edits."])
     ]
+    first = json.loads(answers[0])
+    first["mutations"].append({"operation": "NEW"})
+    answers[0] = json.dumps(first)
     complete = AsyncMock(side_effect=answers)
     plan = await RuleService()._build_compile_plan(
         instruction="",
@@ -2752,3 +2755,204 @@ async def test_a_quote_with_another_line_break_is_not_accepted():
             vlm=SimpleNamespace(get_completion_async=complete),
         )
     assert complete.await_count == 3
+
+
+def _uncertain(*quotes, **fields):
+    return {"operation": "UNCERTAIN", "evidence_spans": list(quotes), **fields}
+
+
+def _quote_reply(*quotes):
+    return {"corrections": [{"id": index, "quote": quote} for index, quote in enumerate(quotes, 1)]}
+
+
+async def _build_with_answers(complete, *, source="", instruction="", rules=None):
+    return await RuleService()._build_compile_plan(
+        instruction=instruction,
+        source_text=source,
+        scenarios=[],
+        rules=rules or [],
+        ctx=_ctx(),
+        vlm=SimpleNamespace(get_completion_async=complete),
+    )
+
+
+def _answer_model(*answers):
+    return AsyncMock(side_effect=[json.dumps(a) if isinstance(a, dict) else a for a in answers])
+
+
+def _quote_items(complete, call):
+    prompt = complete.await_args_list[call].kwargs["prompt"]
+    return json.JSONDecoder().raw_decode(prompt.split("\nfailed_quotations:\n", 1)[1])[0]
+
+
+@pytest.mark.asyncio
+async def test_only_the_bad_quotes_are_sent_and_changed():
+    source = "Keep all logs.\nFiles MUST\nbe listed. Match *logs* today."
+    first = {
+        "reason": "r",
+        "mutations": [
+            _uncertain("Keep all logs.", reason="good"),
+            _uncertain(
+                "Keep all logs.", "Files MUST be listed.", "Match logs today.", reason="bad"
+            ),
+        ],
+    }
+    corrected = ["Files MUST\nbe listed.", "Match *logs* today."]
+    complete = _answer_model(first, _quote_reply(*corrected))
+    plan = await _build_with_answers(complete, source=source)
+    expected = RuleCompilePlan.model_validate(first)
+    expected.mutations[1].evidence_spans = ["Keep all logs.", *corrected]
+    assert plan == expected and complete.await_count == 2
+    prompt = complete.await_args_list[1].kwargs["prompt"]
+    assert "previous_response" not in prompt
+    assert _quote_items(complete, 1) == [
+        {
+            "id": i,
+            "rule": {"reason": "bad"},
+            "field": "evidence_spans",
+            "quote": old,
+            "probable_source_text": new,
+        }
+        for i, (old, new) in enumerate(
+            zip(first["mutations"][1]["evidence_spans"][1:], corrected, strict=True), 1
+        )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_answer",
+    [
+        pytest.param({"corrections": [{"id": 2, "quote": "exact"}]}, id="unknown"),
+        pytest.param({"corrections": [{"id": 1, "quote": "exact"}, {"id": 1}]}, id="duplicate"),
+        pytest.param({"corrections": [{"id": True, "quote": "exact"}]}, id="boolean"),
+        pytest.param({"corrections": [{"id": 1.0, "quote": "exact"}]}, id="float"),
+        pytest.param(_quote_reply("invented"), id="inexact"),
+        pytest.param(_quote_reply("   "), id="blank"),
+        pytest.param(_quote_reply("z" * 4_001), id="oversized-applicability"),
+        pytest.param(_quote_reply("other input\nexact"), id="synthetic-join"),
+        pytest.param("not JSON", id="no-json"),
+        pytest.param('{"corrections": [{"id": 1, "quote": "exact"}', id="truncated-json"),
+        pytest.param({"mutations": [_uncertain("exact")]}, id="full-plan"),
+        pytest.param(
+            {
+                "corrections": [
+                    {"id": 1, "quote": "exact", "reason": "alter rule", "operation": "ARCHIVE"}
+                ]
+            },
+            id="extra-entry-field",
+        ),
+        pytest.param(
+            '{"corrections": [{"id": 2, "id": 1, "quote": "exact"}]}', id="duplicate-json-key"
+        ),
+    ],
+)
+async def test_bad_corrections_change_nothing(bad_answer):
+    mutation = RuleMutation(
+        operation="NEW",
+        record=_record("keep-logs"),
+        scenario=RuleScenarioRef(name="Logs", description="Log retention."),
+        applicability_evidence="wrong boundary",
+        evidence_spans=["exact"],
+    )
+    first = RuleCompilePlan(mutations=[mutation], reason="Keep my plan.").model_dump()
+    complete = _answer_model(first, bad_answer, _quote_reply("exact"))
+    plan = await _build_with_answers(
+        complete, source="exact\n" + "z" * 4_001, instruction="other input"
+    )
+    expected = mutation.model_copy(update={"applicability_evidence": "exact"})
+    assert plan == RuleCompilePlan(mutations=[expected], reason="Keep my plan.")
+    assert complete.await_count == 3
+    assert _quote_items(complete, 1) == _quote_items(complete, 2)
+    [item] = _quote_items(complete, 2)
+    assert item["rule"] == mutation.record.model_dump(
+        include={"name", "content", "applies_when", "exception"}
+    )
+    assert item["probable_source_text"] is None
+
+
+@pytest.mark.asyncio
+async def test_no_supporting_quote_uses_the_full_correction():
+    first = {"reason": "keep", "mutations": [_uncertain("Store logs now.", "wrong")]}
+    reply = _quote_reply("Store logs\nnow.", None)
+    reply["corrections"][1]["reason"] = "No supporting sentence."
+    final = {"mutations": [_uncertain("Store logs\nnow.")]}
+    complete = _answer_model(first, reply, final)
+    await _build_with_answers(complete, source="Store logs\nnow.")
+    prompt = complete.await_args_list[2].kwargs["prompt"]
+    assert "failed deterministic validation" in prompt
+    diagnostic = json.JSONDecoder().raw_decode(prompt.split("validation_failure:\n")[1])[0]
+    previous = RuleCompilePlan.model_validate_json(diagnostic["previous_response"])
+    assert previous.reason == "keep"
+    assert previous.mutations[0].evidence_spans == ["Store logs\nnow.", "wrong"]
+    assert "No supporting sentence." in diagnostic["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["ARCHIVE", "REPLACE", "PAUSE", "RESTORE", "UPDATE"])
+async def test_protected_quotes_use_the_full_correction(operation):
+    target = _stored_rule("old", status="paused" if operation == "RESTORE" else "active")
+    mutation = {
+        "operation": operation,
+        "target_ids": ["old"],
+        "evidence_spans": ["Keep logs today."],
+    }
+    if operation == "REPLACE":
+        mutation.update(record=_record().model_dump(), applicability_evidence="exact")
+    if operation == "UPDATE":
+        mutation.update(
+            record=target.record.model_dump(),
+            applicability_evidence="existing:old",
+            evidence_spans=["exact"],
+            carried_over={
+                "existing_requirements": ["old"],
+                "dropped": [{"requirement": "old", "user_quote": "Keep logs today."}],
+            },
+        )
+    complete = _answer_model({"mutations": [mutation]}, {"mutations": []})
+    await _build_with_answers(complete, instruction="Keep logs\ntoday. exact", rules=[target])
+    repair = complete.await_args_list[1].kwargs["prompt"]
+    assert "failed deterministic validation" in repair and "probable_source_text" not in repair
+
+
+@pytest.mark.asyncio
+async def test_other_problems_use_the_full_correction():
+    first = {"mutations": [_uncertain("bad"), {"operation": "NEW"}]}
+    complete = _answer_model(first, {"mutations": []})
+    await _build_with_answers(complete, source="exact")
+    repair = complete.await_args_list[1].kwargs["prompt"]
+    assert "failed deterministic validation" in repair and "probable_source_text" not in repair
+
+
+@pytest.mark.asyncio
+async def test_the_same_bad_quote_in_two_rules_gives_two_items():
+    first = {"mutations": [_uncertain("bad", reason="first"), _uncertain("bad", reason="second")]}
+    reply = {"corrections": [{"id": 2, "quote": "two"}, {"id": 1, "quote": "one"}]}
+    complete = _answer_model(first, reply)
+    plan = await _build_with_answers(complete, source="one two")
+    items = _quote_items(complete, 1)
+    assert [(item["id"], item["quote"], item["rule"]["reason"]) for item in items] == [
+        (1, "bad", "first"),
+        (2, "bad", "second"),
+    ]
+    assert [m.evidence_spans for m in plan.mutations] == [["one"], ["two"]]
+
+
+@pytest.mark.asyncio
+async def test_two_corrections_is_the_maximum():
+    first = {"mutations": [_uncertain("bad")]}
+    complete = _answer_model(first, _quote_reply("bad"), _quote_reply("worse"))
+    with pytest.raises(VLMFailedError, match="after 2 repair attempts"):
+        await _build_with_answers(complete, source="exact")
+    assert complete.await_count == 3
+    assert _quote_items(complete, 1) == _quote_items(complete, 2)
+
+
+def test_quote_request_rejects_overflow():
+    with pytest.raises(InvalidArgumentError, match="quote correction prompt does not fit"):
+        RuleService._render_quote_correction_prompt(
+            instruction="",
+            source_text="Exact. " * 1_000,
+            items=[],
+            prompt_token_limit=800,
+        )
