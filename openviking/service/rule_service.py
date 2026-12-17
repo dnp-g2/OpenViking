@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -35,6 +36,7 @@ from openviking.service.rule_jev import (
     RuleJevInput,
     ScenarioJevClient,
 )
+from openviking.service.rule_plan_check import PlanProblem, describe_problems
 from openviking.service.rule_source_limits import SourceLimits, SourceText, source_limit_policy
 from openviking.service.search_service import SearchService
 from openviking.service.task_domain import TaskPatch, task_failure_to_error
@@ -83,6 +85,7 @@ DEFAULT_RULE_SCENARIO_SCORE_THRESHOLD = 0.1
 DEFAULT_RULE_PROBABILITY_THRESHOLD = 0.65
 DEFAULT_ARCHIVED_RETENTION_DAYS = 30
 MAX_COMPILE_REPAIR_ATTEMPTS = 2
+MAX_COMPILE_MUTATIONS = 64
 COMPILER_RULE_STATUSES = frozenset({"active", "paused"})
 
 
@@ -401,7 +404,7 @@ class RuleMutation(BaseModel):
 class RuleCompilePlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mutations: list[RuleMutation] = Field(default_factory=list, max_length=64)
+    mutations: list[RuleMutation] = Field(default_factory=list, max_length=MAX_COMPILE_MUTATIONS)
     reason: str = Field(default="", max_length=2_000)
 
 
@@ -850,18 +853,100 @@ class RuleService:
         }
 
     @staticmethod
-    def _validate_plan_evidence(plan: RuleCompilePlan, *, material: str) -> None:
-        def validate(mutation: RuleMutation) -> None:
+    def _read_plan_answer(
+        response: Any,
+    ) -> tuple[dict[str, Any], list[tuple[int, RuleMutation]], list[PlanProblem]]:
+        parsed = parse_json_from_response(response)
+        if parsed is None or parsed == "":
+            return {}, [], [PlanProblem(None, "", "no_json", "Rule compiler returned no JSON plan")]
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("mutations", []), list):
+            return (
+                {},
+                [],
+                [
+                    PlanProblem(
+                        None, "", "invalid_shape", "Expected a JSON object with a mutations list"
+                    )
+                ],
+            )
+
+        raw_mutations = parsed.get("mutations", [])
+        problems = []
+        if len(raw_mutations) > MAX_COMPILE_MUTATIONS:
+            problems.append(
+                PlanProblem(
+                    None,
+                    "",
+                    "too_many_mutations",
+                    f"{len(raw_mutations)} mutations, the maximum is {MAX_COMPILE_MUTATIONS}",
+                )
+            )
+
+        def details(exc: ValidationError, prefix: tuple[str | int, ...] = ()) -> str:
+            return "; ".join(
+                f"{'.'.join(map(str, (*prefix, *error['loc']))) or 'mutation'}: {error['msg']}"
+                for error in exc.errors(include_input=False, include_url=False)
+            )
+
+        try:
+            header = RuleCompilePlan.model_validate({**parsed, "mutations": []})
+        except ValidationError as exc:
+            problems.append(PlanProblem(None, "", "invalid_shape", details(exc)))
+            header = RuleCompilePlan()
+
+        mutations = []
+        for index, raw in enumerate(raw_mutations):
+            try:
+                mutations.append((index, RuleMutation.model_validate(raw)))
+            except ValidationError as exc:
+                record = raw.get("record") if isinstance(raw, dict) else None
+                name = record.get("name") if isinstance(record, dict) else None
+                problems.append(
+                    PlanProblem(
+                        index,
+                        name if isinstance(name, str) else "",
+                        "invalid_shape",
+                        details(exc, ("mutations", index)),
+                    )
+                )
+        return {"reason": header.reason}, mutations, problems
+
+    @staticmethod
+    def _plan_evidence_problems(
+        mutations: Sequence[tuple[int, RuleMutation]], *, material: str
+    ) -> list[PlanProblem]:
+        problems = []
+        for index, mutation in mutations:
+            name = mutation.record.name if mutation.record else ""
             if not mutation.evidence_spans:
-                raise VLMFailedError(f"{mutation.operation} must include exact input evidence")
+                problems.append(
+                    PlanProblem(
+                        index,
+                        name,
+                        "missing_evidence",
+                        f"{mutation.operation} must include exact input evidence",
+                    )
+                )
             for span in mutation.evidence_spans:
                 if not span.strip() or span not in material:
-                    raise VLMFailedError(
-                        f"{mutation.operation} contains evidence not found in the input"
+                    problems.append(
+                        PlanProblem(
+                            index,
+                            name,
+                            "quote_not_found",
+                            f"{mutation.operation} contains evidence not found in the input: "
+                            f"{json.dumps(span, ensure_ascii=False)}",
+                        )
                     )
+        return problems
 
-        for mutation in plan.mutations:
-            validate(mutation)
+    @staticmethod
+    def _validate_plan_evidence(plan: RuleCompilePlan, *, material: str) -> None:
+        problems = RuleService._plan_evidence_problems(
+            list(enumerate(plan.mutations)), material=material
+        )
+        if problems:
+            raise VLMFailedError(describe_problems(problems))
 
     @staticmethod
     def _validate_compile_plan(
@@ -871,43 +956,82 @@ class RuleService:
         existing_rules: list[StoredRule],
         instruction_text: str = "",
     ) -> None:
-        RuleService._validate_plan_evidence(plan, material=material)
+        problems = RuleService._collect_plan_problems(
+            list(enumerate(plan.mutations)),
+            material=material,
+            existing_rules=existing_rules,
+            instruction_text=instruction_text,
+        )
+        if problems:
+            raise VLMFailedError(describe_problems(problems))
+
+    @staticmethod
+    def _collect_plan_problems(
+        mutations: Sequence[tuple[int, RuleMutation]],
+        *,
+        material: str,
+        existing_rules: list[StoredRule],
+        instruction_text: str = "",
+    ) -> list[PlanProblem]:
+        problems = RuleService._plan_evidence_problems(mutations, material=material)
         rules_by_id = {rule.atomic_id: rule for rule in existing_rules}
-        seen_targets: set[str] = set()
-        operations = {mutation.operation for mutation in plan.mutations}
+        target_indices: dict[str, set[int]] = {}
+        for index, mutation in mutations:
+            for target_id in mutation.target_ids:
+                target_indices.setdefault(target_id, set()).add(index)
+        operations = {mutation.operation for _, mutation in mutations}
         if {"REJECT", "UNCERTAIN"}.issubset(operations):
-            raise VLMFailedError("REJECT and UNCERTAIN cannot appear in the same plan")
-
-        def meaningful_exception(value: str) -> str:
-            stripped = value.strip()
-            return "" if stripped.casefold() in {"", "none", "(none)", "[]", "[ ]"} else stripped
-
-        def applicability(record: RuleRecord) -> tuple[str, str]:
-            return (
-                record.applies_when.strip(),
-                meaningful_exception(record.exception),
+            problems.append(
+                PlanProblem(
+                    None,
+                    "",
+                    "conflicting_operations",
+                    "REJECT and UNCERTAIN cannot appear in the same plan",
+                )
             )
 
-        for index, mutation in enumerate(plan.mutations):
-            label = f"mutation {index} ({mutation.operation})"
-            if mutation.operation == "ARCHIVE" and not any(
+        def applicability(record: RuleRecord) -> tuple[str, str]:
+            exception = record.exception.strip()
+            if exception.casefold() in {"none", "(none)", "[]", "[ ]"}:
+                exception = ""
+            return record.applies_when.strip(), exception
+
+        for index, mutation in mutations:
+            operation = mutation.operation
+            record = mutation.record
+            name = record.name if record else ""
+            primary_id = mutation.target_ids[0] if mutation.target_ids else ""
+            primary = rules_by_id.get(primary_id)
+
+            def add(kind: str, detail: str, *, index=index, name=name, operation=operation) -> None:
+                problems.append(PlanProblem(index, name, kind, f"({operation}) {detail}"))
+
+            if operation == "ARCHIVE" and not any(
                 span.strip() and span in instruction_text for span in mutation.evidence_spans
             ):
-                raise VLMFailedError(
-                    f"{label} requires explicit deletion authorization in instruction_text"
+                add(
+                    "lifecycle",
+                    "requires explicit deletion authorization in instruction_text; evidence_spans: "
+                    + json.dumps(mutation.evidence_spans, ensure_ascii=False),
                 )
-            overlap = seen_targets.intersection(mutation.target_ids)
-            if overlap:
-                raise VLMFailedError(
-                    f"{label} repeats target_ids already used by another mutation: "
-                    f"{sorted(overlap)}"
+            overlaps = sorted(
+                {
+                    target_id
+                    for target_id in mutation.target_ids
+                    if len(target_indices[target_id]) > 1
+                }
+            )
+            if overlaps:
+                add(
+                    "conflicting_operations",
+                    f"repeats target_ids already used by another mutation: {overlaps}",
                 )
-            seen_targets.update(mutation.target_ids)
 
             for target_id in mutation.target_ids:
                 target = rules_by_id.get(target_id)
                 if target is None:
-                    raise VLMFailedError(f"{label} targets unknown rule {target_id}")
+                    add("target", f"targets unknown rule {target_id}")
+                    continue
                 allowed_statuses = {
                     "NOOP": {"active"},
                     "UPDATE": {"active", "paused"},
@@ -915,58 +1039,68 @@ class RuleService:
                     "PAUSE": {"active"},
                     "ARCHIVE": {"active", "paused", "archived"},
                     "RESTORE": {"paused"},
-                }[mutation.operation]
+                }[operation]
                 if target.status not in allowed_statuses:
-                    raise VLMFailedError(
-                        f"{label} targets {target_id} with status {target.status}; "
-                        f"expected {sorted(allowed_statuses)}"
+                    add(
+                        "lifecycle",
+                        f"targets {target_id} with status {target.status}; expected {sorted(allowed_statuses)}",
                     )
 
-            record = mutation.record
             if record is not None:
                 boundary = applicability(record)
                 boundary_evidence = mutation.applicability_evidence.strip()
+                quoted_boundary = json.dumps(mutation.applicability_evidence, ensure_ascii=False)
                 if any(boundary):
                     if boundary_evidence.startswith("existing:"):
-                        if mutation.operation != "UPDATE" or not mutation.target_ids:
-                            raise VLMFailedError(
-                                f"{label} may cite existing applicability only for UPDATE"
+                        if operation != "UPDATE" or not mutation.target_ids:
+                            add(
+                                "applicability",
+                                f"may cite existing applicability only for UPDATE: {quoted_boundary}",
                             )
-                        existing_id = boundary_evidence.split(":", 1)[1].strip()
-                        primary_id = mutation.target_ids[0]
-                        if existing_id != primary_id:
-                            raise VLMFailedError(
-                                f"{label} applicability_evidence must cite existing:{primary_id}"
+                        elif boundary_evidence.split(":", 1)[1].strip() != primary_id:
+                            add(
+                                "applicability",
+                                f"applicability_evidence must cite existing:{primary_id}: {quoted_boundary}",
                             )
-                        if applicability(rules_by_id[primary_id].record) != boundary:
-                            raise VLMFailedError(
-                                f"{label} changed applicability and requires exact new-source "
-                                "applicability_evidence"
+                        elif primary is not None and applicability(primary.record) != boundary:
+                            add(
+                                "applicability",
+                                "changed applicability and requires exact new-source "
+                                f"applicability_evidence: {quoted_boundary}",
                             )
                     elif not boundary_evidence or boundary_evidence not in material:
-                        raise VLMFailedError(f"{label} requires exact input applicability_evidence")
+                        add(
+                            "applicability",
+                            f"requires exact input applicability_evidence: {quoted_boundary}",
+                        )
                 elif boundary_evidence:
-                    raise VLMFailedError(
-                        f"{label} has applicability_evidence but no applicability boundary"
+                    add(
+                        "applicability",
+                        f"has applicability_evidence but no applicability boundary: {quoted_boundary}",
                     )
 
-                if mutation.operation == "UPDATE":
-                    primary = rules_by_id[mutation.target_ids[0]]
-                    if any(applicability(primary.record)) and not any(boundary):
-                        raise VLMFailedError(
-                            f"{label} silently drops the existing applicability boundary"
-                        )
+                if (
+                    operation == "UPDATE"
+                    and primary is not None
+                    and any(applicability(primary.record))
+                    and not any(boundary)
+                ):
+                    add("applicability", "silently drops the existing applicability boundary")
 
-            if mutation.operation == "UPDATE":
+            if operation == "UPDATE":
                 if mutation.carried_over is None:
-                    raise VLMFailedError(
-                        f"{label} requires carried_over to account for existing requirements"
+                    add(
+                        "carried_over", "requires carried_over to account for existing requirements"
                     )
-                for dropped in mutation.carried_over.dropped:
-                    if dropped.user_quote not in material:
-                        raise VLMFailedError(
-                            f"{label} drops a requirement without an exact input quotation"
-                        )
+                else:
+                    for dropped in mutation.carried_over.dropped:
+                        if dropped.user_quote not in material:
+                            add(
+                                "carried_over",
+                                "drops a requirement without an exact input quotation: "
+                                + json.dumps(dropped.user_quote, ensure_ascii=False),
+                            )
+        return problems
 
     async def search_rules(
         self,
@@ -1759,31 +1893,29 @@ class RuleService:
         current_prompt = prompt
         for attempt in range(MAX_COMPILE_REPAIR_ATTEMPTS + 1):
             response = await compiler.get_completion_async(prompt=current_prompt, thinking=True)
-            try:
-                parsed = parse_json_from_response(response)
-                if parsed is None:
-                    raise VLMFailedError("Rule compiler returned no JSON plan")
-                plan = RuleCompilePlan.model_validate(parsed)
-                visible_rule_ids = {str(item.get("atomic_id") or "") for item in rule_data}
-                self._validate_compile_plan(
-                    plan,
+            header, mutations, problems = self._read_plan_answer(response)
+            problems.extend(
+                self._collect_plan_problems(
+                    mutations,
                     material=material,
-                    existing_rules=[rule for rule in rules if rule.atomic_id in visible_rule_ids],
+                    existing_rules=rules,
                     instruction_text=instruction,
                 )
-                return plan
-            except (ValidationError, VLMFailedError) as exc:
-                if attempt >= MAX_COMPILE_REPAIR_ATTEMPTS:
-                    raise VLMFailedError(
-                        "Rule compiler returned an invalid plan after "
-                        f"{MAX_COMPILE_REPAIR_ATTEMPTS} repair attempts: {exc}"
-                    ) from exc
-                current_prompt = self._render_compile_repair_prompt(
-                    prompt,
-                    response=str(response),
-                    validation_error=str(exc),
-                    prompt_token_limit=prompt_token_limit,
+            )
+            if not problems:
+                return RuleCompilePlan(mutations=[mutation for _, mutation in mutations], **header)
+            diagnostic = describe_problems(problems)
+            if attempt >= MAX_COMPILE_REPAIR_ATTEMPTS:
+                raise VLMFailedError(
+                    "Rule compiler returned an invalid plan after "
+                    f"{MAX_COMPILE_REPAIR_ATTEMPTS} repair attempts: {diagnostic}"
                 )
+            current_prompt = self._render_compile_repair_prompt(
+                prompt,
+                response=str(response),
+                validation_error=diagnostic,
+                prompt_token_limit=prompt_token_limit,
+            )
 
         raise AssertionError("unreachable")
 

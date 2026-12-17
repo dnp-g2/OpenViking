@@ -2655,3 +2655,77 @@ async def test_recall_reports_corrupt_scenario_instead_of_silently_omitting_it()
     )
     with pytest.raises(ProcessingError, match="Unreadable recalled Scenario"):
         await service._recall_scenarios("task", ctx=_ctx(), limit=5, score_threshold=0.1)
+
+
+def test_one_check_reports_all_problems_of_an_answer():
+    good = {"operation": "UNCERTAIN", "evidence_spans": ["Confirm before editing."]}
+    bad_quote = {"operation": "UNCERTAIN", "evidence_spans": ["invented one", "invented two"]}
+    bad_shape = {"operation": "NEW", "record": {"name": "confirm-edits"}}
+    answer = json.dumps({"mutations": [good, bad_quote, bad_shape]})
+    _, mutations, problems = RuleService._read_plan_answer(answer)
+    problems += RuleService._collect_plan_problems(
+        mutations, material="Confirm before editing.", existing_rules=[]
+    )
+    assert [(p.index, p.kind) for p in problems] == [
+        (2, "invalid_shape"),
+        (1, "quote_not_found"),
+        (1, "quote_not_found"),
+    ]
+    assert problems[0].rule == "confirm-edits"
+    assert "record.content: Field required" in problems[0].detail
+    assert "invented one" in problems[1].detail
+    assert "invented two" in problems[2].detail
+
+
+@pytest.mark.parametrize(
+    "answer,kind",
+    [
+        ("no json here", "no_json"),
+        ("[]", "invalid_shape"),
+        ('{"mutations": 5}', "invalid_shape"),
+        (
+            json.dumps({"mutations": [{"operation": "UNCERTAIN", "evidence_spans": ["a"]}] * 65}),
+            "too_many_mutations",
+        ),
+    ],
+)
+def test_unusable_answers_give_one_clear_problem(answer, kind):
+    _, _, problems = RuleService._read_plan_answer(answer)
+    assert [(p.index, p.kind) for p in problems] == [(None, kind)]
+
+
+def test_conflicts_name_both_mutations_and_unknown_target_does_not_hide_other_errors():
+    mutations = [
+        (2, RuleMutation(operation="NOOP", target_ids=["missing"], evidence_spans=["input"])),
+        (4, RuleMutation(operation="UPDATE", target_ids=["missing"], record=_record())),
+    ]
+    problems = RuleService._collect_plan_problems(mutations, material="input", existing_rules=[])
+    assert {p.index for p in problems if p.kind == "conflicting_operations"} == {2, 4}
+    assert {p.index for p in problems if p.kind == "target"} == {2, 4}
+    assert {p.kind for p in problems if p.index == 4} >= {
+        "missing_evidence",
+        "applicability",
+        "carried_over",
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_model_gets_all_bad_quotes_in_one_correction():
+    answers = [
+        json.dumps({"mutations": [{"operation": "UNCERTAIN", "evidence_spans": spans}]})
+        for spans in (["wrong a", "wrong b"], ["Confirm edits."])
+    ]
+    complete = AsyncMock(side_effect=answers)
+    plan = await RuleService()._build_compile_plan(
+        instruction="",
+        source_text="Confirm edits.",
+        scenarios=[],
+        rules=[],
+        ctx=_ctx(),
+        vlm=SimpleNamespace(get_completion_async=complete),
+    )
+    assert len(plan.mutations) == 1 and complete.await_count == 2
+    correction = complete.await_args_list[1].kwargs["prompt"]
+    diagnostic = json.JSONDecoder().raw_decode(correction.split("validation_failure:\n")[1])[0]
+    assert "wrong a" in diagnostic["error"]
+    assert "wrong b" in diagnostic["error"]
