@@ -44,7 +44,7 @@ def suggest_source_quote(quote: str, texts: Sequence[str]) -> str | None:
     right = r"(?![\w*_`])" if re.search(r"[\w*_`]$", words[-1]) else ""
     pattern = re.compile(rf"(?={left}({pattern}){right})")
     found = [m[1] for text in texts for m in pattern.finditer(text)]
-    return found[0] if len({" ".join(item.split()) for item in found}) == 1 else None
+    return found[0] if len(set(found)) == 1 else None
 
 
 @dataclass

@@ -39,6 +39,11 @@ def test_describe_problems_limits_the_length():
             "if ok:\n    save()\nnotify()",
             "if ok:\n    save()\nnotify()",
         ),
+        (
+            "if ok: save() notify()",
+            "if ok:\n    save()\nnotify()\n\nif ok:\n    save()\n    notify()",
+            None,
+        ),
         ("Files MAY be listed.", "Files MUST\nbe listed.", None),
         ("Files MUST be listed.", "Files MUST NOT\nbe listed.", None),
         ("The part is set.", "The _part_ is set. The `part` is set.", None),
