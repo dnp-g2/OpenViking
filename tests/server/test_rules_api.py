@@ -271,7 +271,7 @@ def _answer_with_quote(quote):
 @pytest.mark.asyncio
 async def test_task_result_reports_each_model_answer(client, monkeypatch):
     answers = [
-        _answer_with_quote("invented-marker"),
+        _answer_with_quote(""),
         _answer_with_quote("Keep secret-marker\nfor review."),
     ]
     task = await _run_compile_with_answers(client, monkeypatch, answers)
@@ -295,7 +295,7 @@ async def test_failed_task_keeps_the_correction_report(client, monkeypatch):
             "mutations": [
                 {
                     "operation": "UNCERTAIN",
-                    "evidence_spans": ["Keep secret-marker for review.", "invented-marker"],
+                    "evidence_spans": ["", "invented-marker"],
                 }
             ]
         }
@@ -316,9 +316,7 @@ async def test_correction_log_has_no_document_text(client, monkeypatch, caplog):
     monkeypatch.setattr(logger, "propagate", False)
     monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
     caplog.set_level(logging.INFO, logger=logger.name)
-    task = await _run_compile_with_answers(
-        client, monkeypatch, [_answer_with_quote("invented-marker")] * 3
-    )
+    task = await _run_compile_with_answers(client, monkeypatch, [_answer_with_quote("")] * 3)
     assert task["status"] == "failed"
     records = [r for r in caplog.records if r.getMessage() == "Rule compile answer checked"]
     assert len(records) == 3
