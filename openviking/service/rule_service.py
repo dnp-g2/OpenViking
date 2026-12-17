@@ -1970,6 +1970,7 @@ class RuleService:
                 corrections.add_attempt(
                     batch=batch,
                     attempt=attempt,
+                    mode=mode,
                     seconds=seconds,
                     response_chars=0,
                     error_type=error_type,
@@ -1990,9 +1991,9 @@ class RuleService:
             seconds = time.monotonic() - started
             response_text = getattr(response, "content", response)
             response_chars = len(response_text) if isinstance(response_text, str) else 0
-            repairs = []
+            changes = []
             if failed_quotes:
-                mutations, repairs, answer_problems = self._apply_quote_corrections(
+                mutations, changes, answer_problems = self._apply_quote_corrections(
                     response,
                     failed=failed_quotes,
                     mutations=mutations,
@@ -2014,10 +2015,11 @@ class RuleService:
             corrections.add_attempt(
                 batch=batch,
                 attempt=attempt,
+                mode=mode,
                 seconds=seconds,
                 response_chars=response_chars,
                 problems=problems,
-                repairs=repairs,
+                changes=changes,
             )
             kinds = Counter(problem.kind for problem in problems)
             log = logger.warning if problems else logger.info
@@ -2034,7 +2036,7 @@ class RuleService:
                     "problem_kinds": ",".join(
                         f"{kind}:{count}" for kind, count in sorted(kinds.items())
                     ),
-                    "repaired_quote_count": len(repairs),
+                    "corrected_quote_count": len(changes),
                 },
             )
             if not plan_problems:

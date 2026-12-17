@@ -243,7 +243,7 @@ async def test_task_api_includes_compile_report_before_any_model_call(client, se
     assert task["result"]["corrections"] == {
         "model_calls": 0,
         "attempts": [],
-        "repaired_quotes": [],
+        "corrected_quotes": [],
     }
 
 
@@ -285,7 +285,7 @@ async def test_task_result_reports_each_model_answer(client, monkeypatch):
         assert (attempt["batch"], attempt["attempt"], attempt["mode"]) == (1, number, "full")
         assert attempt["response_chars"] == len(answer)
         assert attempt["seconds"] >= 0
-    assert report["repaired_quotes"] == []
+    assert report["corrected_quotes"] == []
 
 
 @pytest.mark.asyncio
@@ -304,7 +304,7 @@ async def test_failed_task_keeps_the_correction_report(client, monkeypatch):
     assert task["status"] == "failed"
     report = task["result"]["corrections"]
     assert report["model_calls"] == len(report["attempts"]) == 3
-    assert report["repaired_quotes"] == []
+    assert report["corrected_quotes"] == []
     assert all(
         attempt["problems"][0]["kind"] == "quote_not_found" for attempt in report["attempts"]
     )
@@ -316,31 +316,60 @@ async def test_correction_log_has_no_document_text(client, monkeypatch, caplog):
     monkeypatch.setattr(logger, "propagate", False)
     monkeypatch.setattr(logger, "handlers", [*logger.handlers, caplog.handler])
     caplog.set_level(logging.INFO, logger=logger.name)
-    task = await _run_compile_with_answers(client, monkeypatch, [_answer_with_quote("")] * 3)
+    mixed = json.dumps(
+        {
+            "mutations": [
+                {
+                    "operation": "UNCERTAIN",
+                    "evidence_spans": [
+                        "Keep secret-marker for review.",
+                        "invented-marker",
+                    ],
+                }
+            ]
+        }
+    )
+    correction = json.dumps(
+        {
+            "corrections": [
+                {"id": 1, "quote": "Keep secret-marker\nfor review."},
+                {"id": 2, "quote": None, "reason": "explanation-marker"},
+            ]
+        }
+    )
+    task = await _run_compile_with_answers(
+        client, monkeypatch, [mixed, correction, _answer_with_quote("")]
+    )
     assert task["status"] == "failed"
+    report = task["result"]["corrections"]
+    assert [attempt["mode"] for attempt in report["attempts"]] == ["full", "quotes", "full"]
+    assert len(report["corrected_quotes"]) == 1
     records = [r for r in caplog.records if r.getMessage() == "Rule compile answer checked"]
     assert len(records) == 3
-    for attempt, record in enumerate(records, 1):
+    expected = [
+        ("full", 2, "quote_not_found:2", 0),
+        ("quotes", 2, "no_supporting_quote:1,quote_not_found:1", 1),
+        ("full", 1, "quote_not_found:1", 0),
+    ]
+    for attempt, (record, (mode, count, kinds, changes)) in enumerate(
+        zip(records, expected, strict=True), 1
+    ):
         fields = safe_log_fields(vars(record))
         assert fields == {
             **fields,
             "task_id": task["task_id"],
             "batch": 1,
             "attempt": attempt,
-            "mode": "full",
-            "problem_count": 1,
-            "problem_kinds": "quote_not_found:1",
-            "repaired_quote_count": 0,
+            "mode": mode,
+            "problem_count": count,
+            "problem_kinds": kinds,
+            "corrected_quote_count": changes,
         }
         assert fields["seconds"] >= 0 and fields["response_chars"] > 0
         assert record.levelno == logging.WARNING
-    assert "secret-marker" not in caplog.text
-    assert "invented-marker" not in caplog.text
-    assert all(
-        "secret-marker" not in str(vars(r)) and "invented-marker" not in str(vars(r))
-        for r in caplog.records
-        if r.name == logger.name
-    )
+    for marker in ("secret-marker", "invented-marker", "explanation-marker"):
+        assert marker not in caplog.text
+        assert all(marker not in str(vars(r)) for r in caplog.records if r.name == logger.name)
 
 
 @pytest.mark.asyncio
@@ -354,3 +383,46 @@ async def test_model_error_is_counted_in_failed_task(client, monkeypatch):
     [attempt] = report["attempts"]
     assert attempt["response_chars"] == 0 and attempt["seconds"] >= 0
     assert attempt["error_type"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_task_result_shows_a_quote_correction(client, monkeypatch):
+    original, used = "Keep secret-marker for review.", "Keep secret-marker\nfor review."
+    correction = json.dumps({"corrections": [{"id": 1, "quote": used}]})
+    task = await _run_compile_with_answers(
+        client, monkeypatch, [_answer_with_quote(original), correction]
+    )
+    assert task["status"] == "completed"
+    report = task["result"]["corrections"]
+    assert report["model_calls"] == 2
+    assert [attempt["mode"] for attempt in report["attempts"]] == ["full", "quotes"]
+    assert report["attempts"][1]["problems"] == []
+    assert report["corrected_quotes"] == [
+        {
+            "batch": 1,
+            "attempt": 2,
+            "index": 0,
+            "rule": "",
+            "field": "evidence_spans",
+            "original": original,
+            "used": used,
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_task_result_counts_failed_quote_call_in_quote_mode(client, monkeypatch):
+    task = await _run_compile_with_answers(
+        client,
+        monkeypatch,
+        [
+            _answer_with_quote("Keep secret-marker for review."),
+            RuntimeError("provider unavailable"),
+        ],
+    )
+    assert task["status"] == "failed"
+    report = task["result"]["corrections"]
+    assert report["model_calls"] == 2
+    assert [attempt["mode"] for attempt in report["attempts"]] == ["full", "quotes"]
+    assert report["attempts"][1]["error_type"] == "RuntimeError"
+    assert report["corrected_quotes"] == []

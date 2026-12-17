@@ -107,20 +107,20 @@ HTTP 返回 **202 Accepted** 和后台任务记录。Python SDK 返回外层 `re
 | `rules_root` | string | 当前用户规则库 URI |
 | `source_uris` | array | 本次来源资源 URI；纯文本输入时可为空 |
 | `source_limits` | object | 来源限制报告。编译失败时，`task.result` 也包含此报告 |
-| `corrections` | object | 编译器调用记录和已修复的引文。编译失败时，`task.result` 也包含此报告 |
+| `corrections` | object | 编译器调用记录和已纠正的引文。编译失败时，`task.result` 也包含此报告 |
 | `plan_reason` | string | 编译计划说明 |
 | `batch_count` | integer | 输入编译批次数 |
 | `operations` | array | 实际变更或未写入原因；字段随操作类型变化 |
 | `written_uris` | array | 本次写入的 Rule 和 Scenario URI |
 | `write_result` | object | 批量写入结果；有写入时可包含独立 `task_id`，用于跟踪索引处理 |
 
-`task.result.corrections` 包含以下字段：
+OV 只接受与输入完全一致的引文。如果模型纠正了引文，可以在 `task.result.corrections` 中查看原引文和纠正后的引文：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `model_calls` | integer | 编译器调用次数，包括纠正调用和失败的调用 |
-| `attempts` | array | 每次调用一条记录，含 `batch`、`attempt`、`mode`、`seconds`、`response_chars` 和 `problems`。每个问题含 `index`、`rule` 和 `kind`。批次和调用编号从 1 开始，变更位置从 0 开始。未返回答案的失败调用还包含 `error_type` |
-| `repaired_quotes` | array | 每次修复一条记录，含 `batch`、`attempt`、`index`、`rule`、`field`、`original` 和 `used`。`used` 是输入中的原文。被拒绝的答案中的修复也可能出现在此数组中 |
+| `attempts` | array | 每次调用一条记录，含 `batch`、`attempt`、`mode`、`seconds`、`response_chars` 和 `problems`。每个问题含 `index`、`rule` 和 `kind`。`mode` 为 `full` 时表示请求完整计划，为 `quotes` 时表示仅请求纠正引文。批次和调用编号从 1 开始，变更位置从 0 开始。未返回答案的失败调用还包含 `error_type` |
+| `corrected_quotes` | array | 每次应用引文纠正时添加一条记录，含 `batch`、`attempt`、`index`、`rule`、`field`、`original` 和 `used`。`used` 是输入中的原文。失败任务中的引文纠正也可能出现在此数组中 |
 
 `task.result.source_limits` 包含以下字段：
 

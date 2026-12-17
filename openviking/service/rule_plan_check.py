@@ -50,23 +50,24 @@ def suggest_source_quote(quote: str, texts: Sequence[str]) -> str | None:
 @dataclass
 class CompileCorrections:
     attempts: list[dict[str, Any]] = field(default_factory=list)
-    repaired_quotes: list[dict[str, Any]] = field(default_factory=list)
+    corrected_quotes: list[dict[str, Any]] = field(default_factory=list)
 
     def add_attempt(
         self,
         *,
         batch: int,
         attempt: int,
+        mode: str,
         seconds: float,
         response_chars: int,
         problems: Sequence[PlanProblem] = (),
-        repairs: Sequence[dict[str, Any]] = (),
+        changes: Sequence[dict[str, Any]] = (),
         error_type: str | None = None,
     ) -> None:
         row = {
             "batch": batch,
             "attempt": attempt,
-            "mode": "full",
+            "mode": mode,
             "seconds": seconds,
             "response_chars": response_chars,
             "problems": [
@@ -77,13 +78,13 @@ class CompileCorrections:
         if error_type is not None:
             row["error_type"] = error_type
         self.attempts.append(row)
-        self.repaired_quotes.extend(
-            {"batch": batch, "attempt": attempt, **repair} for repair in repairs
+        self.corrected_quotes.extend(
+            {"batch": batch, "attempt": attempt, **change} for change in changes
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "model_calls": len(self.attempts),
             "attempts": list(self.attempts),
-            "repaired_quotes": list(self.repaired_quotes),
+            "corrected_quotes": list(self.corrected_quotes),
         }

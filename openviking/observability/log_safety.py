@@ -21,14 +21,14 @@ LEGACY_LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 LOG_FIELDS = frozenset(
     "ts account_id user_id request_id trace_id span_id operation http_method http_route "
     "http_status_code duration_ms role task_id task_type task_status task_stage "
-    "attempt batch mode seconds response_chars problem_count problem_kinds repaired_quote_count "
+    "attempt batch mode seconds response_chars problem_count problem_kinds corrected_quote_count "
     "retry_limit delay queue_depth error_code error_type error_cause error_stack file_type "
     "target_id "
     "degraded sensitive truncated payload total failed skipped original_length".split()
 )
 _PROBLEM_COUNTS = re.compile(
     r"(?:(?:no_json|invalid_shape|too_many_mutations|conflicting_operations|missing_evidence|"
-    r"quote_not_found|applicability|target|lifecycle|carried_over):[0-9]+(?:,|$))*"
+    r"quote_not_found|applicability|target|lifecycle|carried_over|no_supporting_quote):[0-9]+(?:,|$))*"
 )
 _TEXT_ID = re.compile(r"^[A-Za-z0-9_.:/{}@-]{1,256}$")
 _ERROR_STACK = re.compile(r"^[A-Za-z0-9_./:<>,-]{1,512}$")
@@ -45,7 +45,7 @@ _OWNED_PACKAGE_ROOTS = (
 _COUNTS = frozenset(
     (
         "http_status_code duration_ms attempt batch seconds response_chars problem_count "
-        "repaired_quote_count retry_limit delay queue_depth total failed skipped original_length"
+        "corrected_quote_count retry_limit delay queue_depth total failed skipped original_length"
     ).split()
 )
 _FLAGS = frozenset("degraded sensitive truncated payload".split())
@@ -132,7 +132,7 @@ def safe_log_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
             ):
                 safe[key] = value
         elif key == "mode":
-            if value == "full":
+            if isinstance(value, str) and value in {"full", "quotes"}:
                 safe[key] = value
         elif key == "problem_kinds":
             if isinstance(value, str) and len(value) <= 512 and _PROBLEM_COUNTS.fullmatch(value):
