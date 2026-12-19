@@ -33,48 +33,57 @@ from openviking.observability.log_safety import (
     safe_path_for_log,
 )
 
-# Try to import opentelemetry - will be None if not installed
+# Try to import opentelemetry - each name is None if not available.
+# The imports are split into groups, so a name that is missing in one OTel
+# release turns off only the feature that needs it.
 try:
     from opentelemetry import trace as otel_trace
-    from opentelemetry._logs import set_logger_provider
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
-    from opentelemetry.sdk.resources import Resource
     from opentelemetry.trace import Status, StatusCode, format_span_id, format_trace_id
-
-    # Try to import the gRPC exporter.
-    try:
-        from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
-            OTLPLogExporter as OTLPGrpcLogExporter,
-        )
-    except ImportError:
-        OTLPGrpcLogExporter = None
-
-    # Try to import the HTTP exporter.
-    try:
-        from opentelemetry.exporter.otlp.proto.http._log_exporter import (
-            OTLPLogExporter as OTLPHttpLogExporter,
-        )
-    except ImportError:
-        OTLPHttpLogExporter = None
 except ImportError:
     otel_trace = None
-    set_logger_provider = None
-    LoggerProvider = None
-    LoggingHandler = None
-    BatchLogRecordProcessor = None
-    OTLPGrpcLogExporter = None
-    OTLPHttpLogExporter = None
-    Resource = None
     Status = None
     StatusCode = None
     format_span_id = None
     format_trace_id = None
 
+try:
+    from opentelemetry._logs import set_logger_provider
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    from opentelemetry.sdk.resources import Resource
+except ImportError:
+    set_logger_provider = None
+    LoggerProvider = None
+    BatchLogRecordProcessor = None
+    Resource = None
+
+# opentelemetry-sdk 1.46 removed LoggingHandler from opentelemetry.sdk._logs.
+try:
+    from opentelemetry.sdk._logs import LoggingHandler
+except ImportError:
+    LoggingHandler = None
+
+# Try to import the gRPC exporter.
+try:
+    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import (
+        OTLPLogExporter as OTLPGrpcLogExporter,
+    )
+except ImportError:
+    OTLPGrpcLogExporter = None
+
+# Try to import the HTTP exporter.
+try:
+    from opentelemetry.exporter.otlp.proto.http._log_exporter import (
+        OTLPLogExporter as OTLPHttpLogExporter,
+    )
+except ImportError:
+    OTLPHttpLogExporter = None
+
 
 # Global OTel log handler state
 _otel_log_handler_initialized = False
 _otel_log_handler: Any = None
+_otel_log_unavailable_warned = False
 
 _MANAGED_LOGGER_ROOTS = ("openviking", "openviking_cli", "uvicorn")
 _DEPENDENCY_LOGGER_ROOTS = (
@@ -555,6 +564,19 @@ def bind_log_execution_trace(trace_id: Optional[str] = None, span_id: Optional[s
         yield effective_trace_id, effective_span_id
 
 
+def _warn_otel_log_export_unavailable(reason: str) -> None:
+    """Log once per process that OTel log export is requested but cannot start."""
+    global _otel_log_unavailable_warned
+    if _otel_log_unavailable_warned:
+        return
+    _otel_log_unavailable_warned = True
+    get_logger(__name__).warning(
+        "otel log export unavailable reason=%s degraded=true",
+        reason,
+        extra={"degraded": True},
+    )
+
+
 def init_otel_log_handler(
     protocol: str = "grpc",  # "grpc" or "http"
     endpoint: str = "localhost:4317",  # gRPC default: 4317; HTTP default: 4318
@@ -592,10 +614,13 @@ def init_otel_log_handler(
     if (
         set_logger_provider is None
         or LoggerProvider is None
-        or LoggingHandler is None
         or BatchLogRecordProcessor is None
         or Resource is None
     ):
+        _warn_otel_log_export_unavailable("log_sdk_missing")
+        return None
+    if LoggingHandler is None:
+        _warn_otel_log_export_unavailable("logging_handler_missing")
         return None
 
     try:

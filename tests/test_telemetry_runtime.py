@@ -37,6 +37,28 @@ from openviking.telemetry.context import (
 from openviking_cli.utils import logger as logger_module
 
 
+def _otel_sdk_without_logging_handler() -> bool:
+    """True when the installed opentelemetry-sdk is 1.46 or later and has no LoggingHandler.
+
+    OpenViking caps opentelemetry-sdk below 1.46. On a supported SDK a missing
+    handler is a failure, so only the unsupported newer SDK skips.
+    """
+    from importlib.metadata import version
+
+    from packaging.version import Version
+
+    try:
+        from opentelemetry.sdk._logs import LoggingHandler  # noqa: F401
+    except ImportError:
+        return Version(version("opentelemetry-sdk")) >= Version("1.46")
+    return False
+
+
+_NO_SDK_LOGGING_HANDLER_REASON = (
+    "opentelemetry-sdk 1.46+ has no LoggingHandler; OpenViking supports opentelemetry-sdk<1.46"
+)
+
+
 def test_telemetry_summary_breaks_down_llm_and_embedding_token_usage():
     telemetry = MemoryOperationTelemetry(operation="resources.add_resource", enabled=True)
     telemetry.record_token_usage("llm", 11, 7)
@@ -548,6 +570,7 @@ def test_init_tracer_forwards_headers_and_exports_span(
     ],
     ids=["grpc", "http"],
 )
+@pytest.mark.skipif(_otel_sdk_without_logging_handler(), reason=_NO_SDK_LOGGING_HANDLER_REASON)
 def test_init_otel_log_handler_forwards_headers(
     monkeypatch, protocol, endpoint, exporter_name, transport_options
 ):

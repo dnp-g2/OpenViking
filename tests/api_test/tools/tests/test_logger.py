@@ -1,5 +1,7 @@
 import logging
 
+import pytest
+
 from openviking.observability.context import (
     bind_operation_observability_context,
     bind_root_observability_context,
@@ -9,6 +11,28 @@ from openviking.observability.context import (
 from openviking.telemetry.span_models import OperationSpanAttributes, RootSpanAttributes
 from openviking_cli.utils import get_logger
 from openviking_cli.utils.logger import TraceContextFilter, bind_log_execution_trace
+
+
+def _otel_sdk_without_logging_handler() -> bool:
+    """True when the installed opentelemetry-sdk is 1.46 or later and has no LoggingHandler.
+
+    OpenViking caps opentelemetry-sdk below 1.46. On a supported SDK a missing
+    handler is a failure, so only the unsupported newer SDK skips.
+    """
+    from importlib.metadata import version
+
+    from packaging.version import Version
+
+    try:
+        from opentelemetry.sdk._logs import LoggingHandler  # noqa: F401
+    except ImportError:
+        return Version(version("opentelemetry-sdk")) >= Version("1.46")
+    return False
+
+
+_NO_SDK_LOGGING_HANDLER_REASON = (
+    "opentelemetry-sdk 1.46+ has no LoggingHandler; OpenViking supports opentelemetry-sdk<1.46"
+)
 
 
 def test_trace_context_filter_reuses_execution_trace_id_without_active_span():
@@ -326,6 +350,7 @@ def test_log_config_normalizes_levels_and_rejects_unsupported_formats():
         LogConfig(format="%(message)s")
 
 
+@pytest.mark.skipif(_otel_sdk_without_logging_handler(), reason=_NO_SDK_LOGGING_HANDLER_REASON)
 def test_otel_destination_filters_fields_thresholds_and_duplicate_propagation(tmp_path):
     import subprocess
     import sys
@@ -367,6 +392,61 @@ def test_otel_destination_filters_fields_thresholds_and_duplicate_propagation(tm
     result = subprocess.run(
         [sys.executable, "-c", script, str(tmp_path / "otel.log")], capture_output=True, text=True
     )
+    assert result.returncode == 0, result.stderr
+
+
+def test_missing_otel_logging_handler_disables_only_log_export():
+    import subprocess
+    import sys
+    import textwrap
+
+    script = textwrap.dedent("""
+        import logging
+        import opentelemetry.sdk._logs as sdk_logs
+        # Hide the handler, as in opentelemetry-sdk 1.46+.
+        sdk_logs.__dict__.pop('LoggingHandler', None)
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.trace import format_trace_id
+        from openviking_cli.utils import logger as module
+
+        assert module.LoggingHandler is None
+        assert module.otel_trace is not None
+        assert module.format_trace_id is not None
+        assert module.LoggerProvider is not None
+
+        class Records(logging.Handler):
+            def __init__(self):
+                super().__init__()
+                self.records = []
+            def emit(self, record):
+                self.records.append(record)
+
+        records = Records()
+        probe = logging.getLogger('otel.handler.probe')
+        probe.propagate = False
+        probe.setLevel(logging.DEBUG)
+        probe.addHandler(records)
+        module.get_logger = lambda name=None: probe
+        providers = []
+        module.set_logger_provider = providers.append
+
+        assert module.init_otel_log_handler(enabled=False) is None
+        assert records.records == []
+        assert module.init_otel_log_handler(protocol='http', endpoint='http://localhost:4318/v1/logs') is None
+        assert module.init_otel_log_handler(protocol='http', endpoint='http://localhost:4318/v1/logs') is None
+        warnings = [r for r in records.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1, [r.getMessage() for r in records.records]
+        assert 'reason=logging_handler_missing' in warnings[0].getMessage()
+        assert providers == []
+        assert module._otel_log_handler is None
+        assert module._otel_log_handler_initialized is False
+
+        tracer = TracerProvider().get_tracer('probe')
+        with tracer.start_as_current_span('probe') as span:
+            context = module._get_log_context()
+            assert context['trace_id'] == format_trace_id(span.get_span_context().trace_id)
+    """)
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 
 

@@ -85,7 +85,7 @@ dependencies = [
     # OpenTelemetry
     "prometheus-client>=0.24,<1",
     "opentelemetry-api>=1.40,<2",
-    "opentelemetry-sdk>=1.40,<2",
+    "opentelemetry-sdk>=1.40,<1.46",
     "opentelemetry-exporter-otlp-proto-grpc>=1.40,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.40,<2",
     "opentelemetry-instrumentation-asyncio>=0.61b0",
