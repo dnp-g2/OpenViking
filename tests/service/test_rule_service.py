@@ -2734,6 +2734,77 @@ async def test_only_the_bad_quotes_are_sent_and_changed():
 
 
 @pytest.mark.asyncio
+async def test_compile_warn_repairs_quote_using_only_retained_source(tmp_path, monkeypatch):
+    class _Tracker:
+        patch_task = AsyncMock()
+
+    ctx = _ctx()
+    uri = "viking://resources/policy.md"
+    kept_text = "Record *all* decisions."
+    # A second spelling after the cut: if the cut-off text leaks into the repair,
+    # the suggestion has two different matches and is empty.
+    content = f"{kept_text}\nRecord _all_ decisions."
+    header = f"## Source: {uri}\n"
+    budget = len(header) + len(kept_text)
+    monkeypatch.setattr("openviking.service.rule.service.MAX_SOURCE_CHARS", budget)
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(uri, content, ctx=ctx)
+    complete = _answer_model(
+        {"reason": "r", "mutations": [_uncertain("Record all decisions.", reason="bad")]},
+        _quote_reply(kept_text),
+    )
+    service = RuleService()
+    service.set_dependencies(
+        fs=FSService(viking_fs=viking_fs),
+        resources=SimpleNamespace(),
+        search=SimpleNamespace(),
+        vlm_resolver=SimpleNamespace(
+            get_vlm=AsyncMock(return_value=SimpleNamespace(get_completion_async=complete))
+        ),
+        rules_config=RulesConfig(on_source_limit="warn"),
+    )
+    monkeypatch.setattr("openviking.service.rule.service.get_task_tracker", lambda: _Tracker())
+    monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_find_relevant_rules",
+        AsyncMock(return_value=SimpleNamespace(scenarios=[], selected=[])),
+    )
+
+    result = await service._compile(
+        RuleCompileRequest(sources=[{"resource_uri": uri}]),
+        ctx=ctx,
+        task_id="rul_cut_repair",
+    )
+
+    prompts = [call.kwargs["prompt"] for call in complete.await_args_list]
+    assert len(prompts) == 2
+    assert all("_all_" not in prompt for prompt in prompts)
+    assert header + kept_text in prompts[1]
+    assert _quote_items(complete, 1) == [
+        {
+            "id": 1,
+            "rule": {"reason": "bad"},
+            "field": "evidence_spans",
+            "quote": "Record all decisions.",
+            "probable_source_text": kept_text,
+        }
+    ]
+    assert result["source_limits"] == {
+        "limited": True,
+        "cut": [{"uri": uri, "kept_chars": budget, "total_chars": len(header) + len(content)}],
+        "skipped": [],
+        "directories": [],
+        "unreadable": [],
+    }
+    corrections = result["corrections"]
+    assert [attempt["mode"] for attempt in corrections["attempts"]] == ["full", "quotes"]
+    [corrected] = corrections["corrected_quotes"]
+    assert corrected["original"] == "Record all decisions."
+    assert corrected["used"] == kept_text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "bad_answer",
     [
