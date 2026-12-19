@@ -13,11 +13,13 @@ from openviking_sdk import AsyncHTTPClient, SyncHTTPClient
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("client_type", [AsyncHTTPClient, SyncHTTPClient])
-@pytest.mark.parametrize("policy", [None, "warn", "fail"])
+@pytest.mark.parametrize("policy", [None, "explicit-null", "warn", "fail"])
 async def test_rule_compile_source_limit_option(client_type, policy):
     expected = {"to": "viking://~/memories/rules", "instruction": "Record decisions.", "from": []}
     options = None if policy is None else {"on_source_limit": policy}
-    if policy is not None:
+    if policy == "explicit-null":
+        options = {"on_source_limit": None}
+    elif policy is not None:
         expected["on_source_limit"] = policy
 
     def handle(request):
