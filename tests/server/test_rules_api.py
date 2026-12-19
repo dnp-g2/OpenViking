@@ -107,6 +107,7 @@ async def test_rule_compile_route_rejects_invalid_source_limit_policy(client):
             {
                 "to": RULES_ROOT,
                 "skill": "viking://agent/skills/wiki",
+                "from": ["viking://resources/a"],
                 "instruction": "Record decisions.",
                 "on_source_limit": "fail",
             },
