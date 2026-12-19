@@ -1,6 +1,6 @@
 import pytest
 
-from openviking.service.rule_source_limits import SourceLimits, SourceText, source_limit_policy
+from openviking.service.rule.source_limits import SourceLimits, SourceText, source_limit_policy
 
 
 def test_empty_source_limits_report():
