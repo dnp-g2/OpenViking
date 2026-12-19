@@ -615,7 +615,7 @@ Single-host deployments use `local` file/vector storage with a unified `storage.
     <tr>
       <td class="ov-key"><code>parser_api</code> / <code>compile_api</code> / <code>bot.compile</code> / <code>rules</code></td>
       <td class="ov-def">Off / defaults</td>
-      <td>External Understanding API, remote Compile Runtime, Bot Compile concurrency (bounded by <code>vlm.max_concurrent</code>), and Compiled Rules</td>
+      <td>External Understanding API, remote Compile Runtime, Bot Compile concurrency (bounded by <code>vlm.max_concurrent</code>), and Compiled Rules (<code>rules.on_source_limit</code>: <code>warn</code> reports source limits and continues, <code>fail</code> stops before the model call; default <code>warn</code>; see the Rules API)</td>
     </tr>
   </tbody>
 </table>

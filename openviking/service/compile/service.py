@@ -795,8 +795,6 @@ class CompileService:
                 ctx=ctx,
                 on_source_limit=request.on_source_limit,
             )
-        if request.on_source_limit is not None:
-            raise InvalidArgumentError("on_source_limit applies only to rule compilation")
         if request.is_memory_mode:
             if self._memory_runner is None:
                 raise UnavailableError(
