@@ -615,7 +615,7 @@ openviking-server --config /path/to/ov.conf
     <tr>
       <td class="ov-key"><code>parser_api</code> / <code>compile_api</code> / <code>bot.compile</code> / <code>rules</code></td>
       <td class="ov-def">未启用 / 默认</td>
-      <td>外部 Understanding API、远程 Compile Runtime、Bot Compile 并发（受 <code>vlm.max_concurrent</code> 约束）与 Compiled Rule</td>
+      <td>外部 Understanding API、远程 Compile Runtime、Bot Compile 并发（受 <code>vlm.max_concurrent</code> 约束）与 Compiled Rule（<code>rules.on_source_limit</code>：<code>warn</code> 报告来源限制并继续，<code>fail</code> 在调用模型前停止；默认 <code>warn</code>；参见规则 API）</td>
     </tr>
   </tbody>
 </table>

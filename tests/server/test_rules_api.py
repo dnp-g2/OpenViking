@@ -88,23 +88,45 @@ async def test_rule_compile_route_rejects_invalid_source_limit_policy(client):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "body",
+    "body,reason",
     [
-        {
-            "to": "viking://resources/wiki",
-            "skill": "viking://agent/skills/wiki",
-            "from": ["viking://resources/a"],
-            "on_source_limit": "fail",
-        },
-        {"to": "viking://~/memories", "skill": "memory", "on_source_limit": "fail"},
-        {"compile_name": "nightly", "on_source_limit": "fail"},
+        (
+            {
+                "to": "viking://resources/wiki",
+                "skill": "viking://agent/skills/wiki",
+                "from": ["viking://resources/a"],
+                "on_source_limit": "fail",
+            },
+            "on_source_limit",
+        ),
+        (
+            {"to": "viking://~/memories", "skill": "memory", "on_source_limit": "fail"},
+            "on_source_limit",
+        ),
+        (
+            {
+                "to": RULES_ROOT,
+                "skill": "viking://agent/skills/wiki",
+                "instruction": "Record decisions.",
+                "on_source_limit": "fail",
+            },
+            "on_source_limit",
+        ),
+        ({"compile_name": "nightly", "on_source_limit": "fail"}, "To run a saved configuration"),
+        (
+            {"compile_name": "nightly", "args": {}, "on_source_limit": "fail"},
+            "To run a saved configuration",
+        ),
     ],
 )
-async def test_source_limit_policy_is_rejected_outside_rule_compilation(client, body):
+async def test_source_limit_policy_is_rejected_outside_rule_compilation(client, body, reason):
     response = await client.post("/api/v1/compile", json=body)
 
     assert response.status_code == 400, (body, response.text)
     assert response.json()["error"]["code"] == "INVALID_ARGUMENT"
+    assert reason in response.text, response.text
+    tasks = await client.get("/api/v1/tasks")
+    assert tasks.json()["result"] == []
 
 
 @pytest.mark.asyncio
@@ -115,6 +137,7 @@ async def test_source_limit_policy_is_rejected_outside_rule_compilation(client, 
         ("fail", "warn", "completed"),
         ("fail", None, "failed"),
         ("warn", "fail", "failed"),
+        ("fail", "explicit-null", "failed"),
     ],
 )
 async def test_rule_compile_route_reports_source_limits(
@@ -139,7 +162,9 @@ async def test_rule_compile_route_reports_source_limits(
 
     monkeypatch.setattr(VLMConfig, "get_completion_async", complete_rule_plan)
     request = {"to": RULES_ROOT, "from": [uri]}
-    if override is not None:
+    if override == "explicit-null":
+        request["on_source_limit"] = None
+    elif override is not None:
         request["on_source_limit"] = override
     response = await client.post("/api/v1/compile", json=request)
     assert response.status_code == 202, response.text
