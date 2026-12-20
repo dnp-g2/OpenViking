@@ -30,7 +30,7 @@ Set `to` to the current user's rules root (`viking://~/memories/rules` or `vikin
 |---|---|---|---|---|---|
 | `to` | Body | string | Yes | — | Current user's rules root, `viking://~/memories/rules` |
 | `instruction` | Body | `string \| null` | Conditional | `null` | Rule text or explicit lifecycle instruction (≤ 64,000 chars; non-empty after trimming when `from` is empty) |
-| `from` | Body | `array` | Conditional | `[]` | Up to 16 text-parseable sources (at least one of `instruction` or `from` required; multimodal media rejected; Python SDK accepts raw `viking://`, URL, or local paths in `options["sources"]`) |
+| `from` | Body | `array` | Conditional | `[]` | Up to 16 text-parseable sources (at least one of `instruction` or `from` required; a `path`, `source_name` or temp file with an image, audio or video extension fails the task; the rules source reader skips binary files that it reaches and lists them in `source_limits.binary` (an import of a new source runs first and can process media on its own; `fail` stops later rules compiler calls); Python SDK accepts raw `viking://`, URL, or local paths in `options["sources"]`) |
 | `on_source_limit` | Body | `"warn" \| "fail" \| null` | No | Server setting | Override `rules.on_source_limit` for this compile. Accepted only for rule compilation; other Compile requests return HTTP 400. Python SDK: `options={"on_source_limit": "fail"}` |
 
 `warn` continues with the available text and reports any limits. `fail` stops before rule recall, model calls, or rule writes if the report shows a limit. The server checks limits after source collection, so it may already have ingested new sources. The server setting `rules.on_source_limit` in `ov.conf` defaults to `warn`.
@@ -100,17 +100,18 @@ Poll `GET /api/v1/tasks/{task_id}` ([System & Ops API](system-and-ops.md)) until
 }
 ```
 
-**Response fields**: Initial response returns a background task (`task_id`, `task_type`, `status`, `resource_id`, `stage`). Completed `task.result` includes `rules_root`, `source_uris`, `plan_reason`, `batch_count`, `operations[]`, `written_uris[]`, `write_result`, `source_limits`, and `corrections`. Rules accept only evidence that exactly matches the input. `corrections` reports every compiler call (`model_calls`; `attempts[]` with `batch`, `attempt`, `mode`, `seconds`, `response_chars`, `problems[]` of `index`/`rule`/`kind`, and `error_type` when a call returns no answer) and every applied quote correction (`corrected_quotes[]` with `batch`, `attempt`, `index`, `rule`, `field`, `original`, `used`). `mode` is `full` for a complete plan and `quotes` for a quote-only correction request. A failed task also includes `source_limits` and `corrections` in `task.result`. Errors: `400 INVALID_ARGUMENT` (missing input, overlong text, unknown fields, multimodal media sources); background failures appear in `task.error` with code `RULE_COMPILE_FAILED`.
+**Response fields**: Initial response returns a background task (`task_id`, `task_type`, `status`, `resource_id`, `stage`). Completed `task.result` includes `rules_root`, `source_uris`, `plan_reason`, `batch_count`, `operations[]`, `written_uris[]`, `write_result`, `source_limits`, and `corrections`. Rules accept only evidence that exactly matches the input. `corrections` reports every compiler call (`model_calls`; `attempts[]` with `batch`, `attempt`, `mode`, `seconds`, `response_chars`, `problems[]` of `index`/`rule`/`kind`, and `error_type` when a call returns no answer) and every applied quote correction (`corrected_quotes[]` with `batch`, `attempt`, `index`, `rule`, `field`, `original`, `used`). `mode` is `full` for a complete plan and `quotes` for a quote-only correction request. A failed task also includes `source_limits` and `corrections` in `task.result`. Errors: `400 INVALID_ARGUMENT` (missing input, overlong text, unknown fields). Source checks run in the background task, after the `202` response: media sources, and sources that give no readable text after binary files are skipped, fail the task. Background failures appear in `task.error` with code `RULE_COMPILE_FAILED`.
 
 `task.result.source_limits` contains:
 
 | Field | Type | Description |
 |---|---|---|
-| `limited` | boolean | `true` if any list below has entries. All lists are empty for an instruction-only compile |
+| `limited` | boolean | `true` if `cut`, `skipped`, `directories` or `unreadable` has entries. `binary` does not set it. All lists are empty for an instruction-only compile |
 | `cut` | array | One `{uri, kept_chars, total_chars}` object per file whose formatted text was cut |
 | `skipped` | array | URIs of sources or files skipped after the character budget ran out |
 | `directories` | array | One `{uri, limit}` object per capped directory listing |
-| `unreadable` | array | URIs of listed children whose read failed after the character budget ran out |
+| `unreadable` | array | URIs of listed children whose read failed after the character budget ran out, and files refused by extension whose URI contains `#` or `?` |
+| `binary` | array | URIs of files that the reader reached and skipped as binary (the listing and budget limits above still apply): a known binary extension (images, audio, video, PDF, Office, archives), or text that contains a NUL character, which includes UTF-16 and UTF-32 text with ASCII letters. Reported only; does not set `limited`. A file that OV refuses by extension and whose URI contains `#` or `?` is listed in `unreadable` instead, because the extension check cuts the URI at `#` and `?` (T2-13) |
 
 The source text budget is 128,000 characters. Each file's count includes its generated source header. The blank lines that join file chunks inside a directory do not count while cutting that directory's text. The joined directory text, including those separators, uses the budget available to later sources. Blank lines between top-level sources do not count. The directory cap is 128 listing entries per source, including subdirectories.
 

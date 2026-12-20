@@ -9,12 +9,24 @@ def source_limit_policy(configured: str | None, override: str | None) -> str:
     return override or configured or "warn"
 
 
+def looks_binary_text(content: str) -> bool:
+    """Return True when decoded source text holds a NUL, as binary data does.
+
+    Text formats do not contain NUL; git and ripgrep use the same test. The
+    text has already passed the visible-read checks, so it is not repaired here.
+    """
+    return "\x00" in content
+
+
 @dataclass
 class SourceLimits:
     cut: list[dict[str, str | int]] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     directories: list[dict[str, str | int]] = field(default_factory=list)
     unreadable: list[str] = field(default_factory=list)
+    # Binary files are reported, but they are expected in parsed folders and do
+    # not make the report limited.
+    binary: list[str] = field(default_factory=list)
 
     @property
     def limited(self) -> bool:
@@ -30,6 +42,7 @@ class SourceLimits:
             "skipped": self.skipped,
             "directories": self.directories,
             "unreadable": self.unreadable,
+            "binary": self.binary,
         }
 
     def failure_message(self) -> str:

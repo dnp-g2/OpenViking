@@ -1,5 +1,9 @@
+import gzip
+import random
+
 import pytest
 
+from openviking.service.rule import source_limits
 from openviking.service.rule.source_limits import SourceLimits, SourceText, source_limit_policy
 
 
@@ -10,6 +14,7 @@ def test_empty_source_limits_report():
         "skipped": [],
         "directories": [],
         "unreadable": [],
+        "binary": [],
     }
 
 
@@ -61,6 +66,7 @@ def test_source_limit_preserves_directory_chunk_budget_and_separators():
         "skipped": [c],
         "directories": [{"uri": root, "limit": 128}],
         "unreadable": [],
+        "binary": [],
     }
     message = limits.failure_message()
     assert all(uri in message for uri in (root, b, c))
@@ -103,3 +109,41 @@ def test_unreadable_child_alone_marks_the_report_limited():
 )
 def test_source_limit_policy_precedence(configured, override, expected):
     assert source_limit_policy(configured, override) == expected
+
+
+def test_binary_files_do_not_mark_sources_as_limited():
+    uri = "viking://resources/a.png"
+    limits = SourceLimits(binary=[uri])
+    assert limits.limited is False
+    assert limits.to_dict()["binary"] == [uri]
+
+
+def _decode_like_viking_fs(data: bytes) -> str:
+    for encoding in ("utf-8", "gbk"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            pass
+    return data.decode("latin-1")
+
+
+def test_looks_binary_text():
+    looks_binary_text = source_limits.looks_binary_text
+    compressed = gzip.compress(random.Random(1).randbytes(16384))
+    assert looks_binary_text("\x00" * 100)
+    assert looks_binary_text("PK\x03\x04" + "\x00" * 50 + "a" * 50)
+    assert looks_binary_text("a" * 10_000 + "\x00")
+    assert looks_binary_text(compressed.decode("latin-1"))
+    assert not looks_binary_text("")
+    assert not looks_binary_text("# Rules\n\nAlways record decisions. 规则 café 🚀\n")
+
+
+def test_looks_binary_text_flags_utf16_and_utf32():
+    looks_binary_text = source_limits.looks_binary_text
+    for encoding in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+        decoded = "\ufeffRules: a.".encode(encoding).decode("latin-1")
+        assert looks_binary_text(decoded), encoding
+    assert looks_binary_text("Rules: a.".encode("utf-16-le").decode("utf-8"))
+    assert not looks_binary_text("ÿþAB")
+    # Limit of the rule: UTF-16 text without a zero byte decodes without NUL.
+    assert not looks_binary_text(_decode_like_viking_fs("\ufeff中文".encode("utf-16-le")))

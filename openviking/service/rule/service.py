@@ -31,7 +31,7 @@ from openviking.server.resource_ingest import (
     AddResourceRequest,
     ingest_resource_request,
 )
-from openviking.service.filesystem.service import FSService
+from openviking.service.filesystem.service import FSService, is_binary_read_error
 from openviking.service.resource.service import ResourceService
 from openviking.service.rule.jev import (
     RuleJevClient,
@@ -44,7 +44,12 @@ from openviking.service.rule.plan_check import (
     describe_problems,
     suggest_source_quote,
 )
-from openviking.service.rule.source_limits import SourceLimits, SourceText, source_limit_policy
+from openviking.service.rule.source_limits import (
+    SourceLimits,
+    SourceText,
+    looks_binary_text,
+    source_limit_policy,
+)
 from openviking.service.search.service import SearchService
 from openviking.service.task.domain import TaskPatch, task_failure_to_error
 from openviking.service.task.tracker import TaskRecord, TaskStatus, get_task_tracker
@@ -103,6 +108,16 @@ def _media_extension(value: str | None) -> str | None:
     parsed = urlsplit(value)
     path = unquote(parsed.path or value).lower().rstrip("/")
     return next((extension for extension in MEDIA_EXTENSIONS if path.endswith(extension)), None)
+
+
+def _uri_may_hide_extension(uri: str) -> bool:
+    """Whether a refusal by extension may come from the wrong extension.
+
+    The filesystem extension check cuts the whole URI at the first "#" or "?"
+    (T2-13), so for such a URI the refused extension may belong to another part.
+    """
+    path = uri.removeprefix("viking://")
+    return "#" in path or "?" in path
 
 
 def _validate_text_source(source: AddResourceRequest) -> None:
@@ -1505,11 +1520,15 @@ class RuleService:
         remaining = MAX_SOURCE_CHARS
         for uri in source_uris:
             source = SourceText(remaining, source_limits)
+            binary_before = len(source_limits.binary)
             await self._read_source(uri, ctx, source)
             if not source.has_text:
+                binary_count = len(source_limits.binary) - binary_before
+                skipped = f" ({binary_count} binary files skipped)" if binary_count else ""
                 raise InvalidArgumentError(
+                    # The count goes before the URI: task errors are cut at 500 characters.
                     "Rule compilation only supports sources that contain readable text after "
-                    f"resource parsing: {uri}"
+                    f"resource parsing{skipped}: {uri}"
                 )
             if remaining == 0:
                 source_limits.skipped.append(uri)
@@ -1527,6 +1546,17 @@ class RuleService:
             try:
                 content = await fs.read_visible(uri, ctx)
             except UnicodeError:
+                return
+            except OpenVikingError as exc:
+                if not is_binary_read_error(exc):
+                    raise
+                if _uri_may_hide_extension(uri):
+                    source.limits.unreadable.append(uri)
+                else:
+                    source.limits.binary.append(uri)
+                return
+            if looks_binary_text(content):
+                source.limits.binary.append(uri)
                 return
             source.add(uri, content)
             return
@@ -1551,10 +1581,23 @@ class RuleService:
                     continue
                 content = await fs.read_visible(child_uri, ctx)
             except (AGFSClientError, OpenVikingError, UnicodeError) as exc:
+                # Binary files are expected in parsed folders: report them, even
+                # after the budget is used up, and keep reading.
+                if isinstance(exc, OpenVikingError) and is_binary_read_error(exc):
+                    if _uri_may_hide_extension(child_uri):
+                        # Not proof of a binary file: report it as a limit so
+                        # on_source_limit=fail does not compile without it.
+                        source.limits.unreadable.append(child_uri)
+                    else:
+                        source.limits.binary.append(child_uri)
+                    continue
                 if source.has_text and source.remaining == 0:
                     source.limits.unreadable.append(child_uri)
                 elif not isinstance(exc, (NotFoundError, UnicodeError)):
                     raise
+                continue
+            if looks_binary_text(content):
+                source.limits.binary.append(child_uri)
                 continue
             source.add(child_uri, content)
             if source.budget == 0 and source.has_text:

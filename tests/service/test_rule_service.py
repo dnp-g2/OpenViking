@@ -1,5 +1,7 @@
 import asyncio
+import gzip
 import json
+import random
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Literal
@@ -40,6 +42,7 @@ from openviking.utils.token_estimation import estimate_text_tokens
 from openviking_cli.exceptions import (
     InvalidArgumentError,
     NotFoundError,
+    PermissionDeniedError,
     ProcessingError,
     VLMFailedError,
 )
@@ -1615,6 +1618,7 @@ async def test_collect_sources_reports_only_real_directory_overflow(tmp_path, ex
         "skipped": [],
         "directories": [{"uri": root, "limit": MAX_SOURCE_FILES}] if extra else [],
         "unreadable": [],
+        "binary": [],
     }
 
 
@@ -1664,6 +1668,7 @@ async def test_compile_fails_when_a_child_cannot_be_read_after_exact_budget(tmp_
         "skipped": [],
         "directories": [],
         "unreadable": [unreadable],
+        "binary": [],
     }
 
 
@@ -2264,6 +2269,7 @@ async def test_compile_batches_sequentially_and_writes_once(monkeypatch):
         "skipped": [],
         "directories": [],
         "unreadable": [],
+        "binary": [],
     }
     assert result["operations"][0]["operation"] == "NEW"
     assert all(item["operation"] == "NOOP" for item in result["operations"][1:])
@@ -2796,6 +2802,7 @@ async def test_compile_warn_repairs_quote_using_only_retained_source(tmp_path, m
         "skipped": [],
         "directories": [],
         "unreadable": [],
+        "binary": [],
     }
     corrections = result["corrections"]
     assert [attempt["mode"] for attempt in corrections["attempts"]] == ["full", "quotes"]
@@ -2996,3 +3003,337 @@ def test_quote_request_rejects_overflow():
             items=[],
             prompt_token_limit=800,
         )
+
+
+# T2-10: binary files in rule sources
+
+
+_REPO_PNG = "benchmark/document_understanding/docs/images/comparisons/01-braced-equations.png"
+
+
+def _png_bytes() -> bytes:
+    from pathlib import Path
+
+    return (Path(__file__).resolve().parents[2] / _REPO_PNG).read_bytes()
+
+
+def _gzip_bytes() -> bytes:
+    return gzip.compress(random.Random(1).randbytes(16384))
+
+
+def _rules_for(viking_fs, **kwargs):
+    fs = kwargs.pop("fs", None) or FSService(viking_fs=viking_fs)
+    rules = RuleService()
+    rules.set_dependencies(
+        fs=fs,
+        resources=SimpleNamespace(),
+        search=SimpleNamespace(),
+        vlm_resolver=None,
+        **kwargs,
+    )
+    return rules
+
+
+@pytest.mark.asyncio
+async def test_read_source_skips_binary_files_in_mixed_directory(tmp_path):
+    ctx = _ctx()
+    root = "viking://resources/mixed"
+    text_uri = f"{root}/rules.md"
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(text_uri, "Always confirm destructive operations.", ctx=ctx)
+    binaries = {
+        f"{root}/fig.png": _png_bytes(),
+        f"{root}/paper.pdf": b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n" + bytes(64),
+        f"{root}/clip.mp4": b"\x00\x00\x00\x18ftypmp42" + bytes(64),
+        f"{root}/blob.dat": _gzip_bytes(),
+    }
+    for uri, data in binaries.items():
+        await viking_fs.write_file_bytes(uri, data, ctx=ctx)
+
+    limits = SourceLimits()
+    text, uris = await _rules_for(viking_fs)._collect_sources(
+        RuleCompileRequest(sources=[{"resource_uri": root}]), ctx, limits
+    )
+
+    assert uris == [root]
+    assert text == f"## Source: {text_uri}\nAlways confirm destructive operations."
+    assert sorted(limits.binary) == sorted(binaries)
+    assert limits.limited is False
+
+
+@pytest.mark.asyncio
+async def test_collect_sources_reports_binary_count_when_no_text(tmp_path):
+    ctx = _ctx()
+    root = "viking://resources/images"
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file_bytes(f"{root}/fig.png", _png_bytes(), ctx=ctx)
+    await viking_fs.write_file_bytes(f"{root}/blob.dat", _gzip_bytes(), ctx=ctx)
+    await viking_fs.write_file(f"{root}/empty.md", " \n", ctx=ctx)
+
+    with pytest.raises(
+        InvalidArgumentError, match=r"readable text.*\(2 binary files skipped\).*images"
+    ):
+        await _rules_for(viking_fs)._collect_sources(
+            RuleCompileRequest(sources=[{"resource_uri": root}]), ctx, SourceLimits()
+        )
+
+
+@pytest.mark.asyncio
+async def test_collect_sources_rejects_single_binary_resource_uri(tmp_path):
+    ctx = _ctx()
+    uri = "viking://resources/fig.png"
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file_bytes(uri, _png_bytes(), ctx=ctx)
+    limits = SourceLimits()
+
+    with pytest.raises(InvalidArgumentError, match=r"readable text.*\(1 binary files skipped\)"):
+        await _rules_for(viking_fs)._collect_sources(
+            RuleCompileRequest(sources=[{"resource_uri": uri}]), ctx, limits
+        )
+    assert limits.binary == [uri]
+
+
+@pytest.mark.asyncio
+async def test_binary_count_survives_task_error_cut_for_long_uri(tmp_path):
+    from openviking.service.task.domain import sanitize_error
+
+    ctx = _ctx()
+    uri = "viking://resources/" + "/".join(["d" * 40] * 11) + "/fig.png"
+    assert len(uri) > 450
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file_bytes(uri, _png_bytes(), ctx=ctx)
+
+    with pytest.raises(InvalidArgumentError) as raised:
+        await _rules_for(viking_fs)._collect_sources(
+            RuleCompileRequest(sources=[{"resource_uri": uri}]), ctx, SourceLimits()
+        )
+    assert "(1 binary files skipped)" in sanitize_error("RULE_COMPILE_FAILED: " + str(raised.value))
+
+
+@pytest.mark.asyncio
+async def test_read_source_skips_utf16_files(tmp_path):
+    ctx = _ctx()
+    root = "viking://resources/encodings"
+    a_uri = f"{root}/a.md"
+    b_uri = f"{root}/b.md"
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(a_uri, "Record decisions.", ctx=ctx)
+    await viking_fs.write_file_bytes(b_uri, "\ufeffKeep logs.".encode("utf-16-le"), ctx=ctx)
+    limits = SourceLimits()
+
+    text, _ = await _rules_for(viking_fs)._collect_sources(
+        RuleCompileRequest(sources=[{"resource_uri": root}]), ctx, limits
+    )
+
+    assert text == f"## Source: {a_uri}\nRecord decisions."
+    assert limits.binary == [b_uri]
+
+
+@pytest.mark.asyncio
+async def test_binary_file_after_budget_goes_to_binary_list(tmp_path, monkeypatch):
+    ctx = _ctx()
+    root = "viking://resources/policy"
+    first = f"{root}/a.md"
+    image = f"{root}/b.png"
+    content = "Record decisions. Keep logs."
+    header = f"## Source: {first}\n"
+    budget = len(header) + 6
+    monkeypatch.setattr("openviking.service.rule.service.MAX_SOURCE_CHARS", budget)
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(first, content, ctx=ctx)
+    await viking_fs.write_file_bytes(image, _png_bytes(), ctx=ctx)
+    limits = SourceLimits()
+
+    await _rules_for(viking_fs)._collect_sources(
+        RuleCompileRequest(sources=[{"resource_uri": root}]), ctx, limits
+    )
+
+    assert limits.binary == [image]
+    assert limits.unreadable == []
+    assert limits.cut == [
+        {"uri": first, "kept_chars": budget, "total_chars": len(header) + len(content)}
+    ]
+    assert limits.skipped == []
+    assert limits.limited is True
+
+
+@pytest.mark.asyncio
+async def test_compile_fail_policy_ignores_binary_files(tmp_path, monkeypatch):
+    class _Tracker:
+        patch_task = AsyncMock()
+
+    ctx = _ctx()
+    root = "viking://resources/policy"
+    text_uri = f"{root}/rules.md"
+    image = f"{root}/page1_img1.png"
+    blob = f"{root}/notes.dat"
+    kept_text = "Record all decisions."
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(text_uri, kept_text, ctx=ctx)
+    await viking_fs.write_file_bytes(image, _png_bytes(), ctx=ctx)
+    await viking_fs.write_file_bytes(blob, b"BLOB-MARKER\x00\x01\x02", ctx=ctx)
+    complete = _answer_model({"reason": "r", "mutations": [_uncertain(kept_text, reason="ok")]})
+    service = RuleService()
+    service.set_dependencies(
+        fs=FSService(viking_fs=viking_fs),
+        resources=SimpleNamespace(),
+        search=SimpleNamespace(),
+        vlm_resolver=SimpleNamespace(
+            get_vlm=AsyncMock(return_value=SimpleNamespace(get_completion_async=complete))
+        ),
+        rules_config=RulesConfig(on_source_limit="fail"),
+    )
+    monkeypatch.setattr("openviking.service.rule.service.get_task_tracker", lambda: _Tracker())
+    monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_find_relevant_rules",
+        AsyncMock(return_value=SimpleNamespace(scenarios=[], selected=[])),
+    )
+
+    result = await service._compile(
+        RuleCompileRequest(sources=[{"resource_uri": root}]),
+        ctx=ctx,
+        task_id="rul_binary_fail_policy",
+    )
+
+    assert complete.await_count == 1
+    prompt = complete.await_args_list[0].kwargs["prompt"]
+    _, _, encoded_sources = prompt.partition("\nparsed_sources:\n")
+    parsed_sources, _ = json.JSONDecoder().raw_decode(encoded_sources)
+    assert parsed_sources == f"## Source: {text_uri}\n{kept_text}"
+    assert "BLOB-MARKER" not in prompt
+    assert sorted(result["source_limits"]["binary"]) == sorted([image, blob])
+    assert result["source_limits"]["limited"] is False
+
+
+@pytest.mark.asyncio
+async def test_read_source_still_raises_other_read_errors(tmp_path, monkeypatch):
+    ctx = _ctx()
+    root = "viking://resources/policy"
+    denied = f"{root}/b.md"
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(f"{root}/a.md", "Record decisions.", ctx=ctx)
+    await viking_fs.write_file(denied, "Keep logs.", ctx=ctx)
+    fs = FSService(viking_fs=viking_fs)
+    read_visible = fs.read_visible
+
+    async def read_with_denial(uri, ctx):
+        if uri == denied:
+            raise PermissionDeniedError(f"Access denied for {uri}", resource=uri)
+        return await read_visible(uri, ctx)
+
+    monkeypatch.setattr(fs, "read_visible", read_with_denial)
+
+    with pytest.raises(PermissionDeniedError):
+        await _rules_for(viking_fs, fs=fs)._collect_sources(
+            RuleCompileRequest(sources=[{"resource_uri": root}]), ctx, SourceLimits()
+        )
+
+
+@pytest.mark.asyncio
+async def test_failed_read_after_budget_still_goes_to_unreadable(tmp_path, monkeypatch):
+    ctx = _ctx()
+    root = "viking://resources/policy"
+    first = f"{root}/a.md"
+    denied = f"{root}/b.md"
+    content = "Record decisions."
+    budget = len(f"## Source: {first}\n{content}")
+    monkeypatch.setattr("openviking.service.rule.service.MAX_SOURCE_CHARS", budget)
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(first, content, ctx=ctx)
+    await viking_fs.write_file(denied, content, ctx=ctx)
+    fs = FSService(viking_fs=viking_fs)
+    read_visible = fs.read_visible
+
+    async def read_with_denial(uri, ctx):
+        if uri == denied:
+            raise PermissionDeniedError(f"Access denied for {uri}", resource=uri)
+        return await read_visible(uri, ctx)
+
+    monkeypatch.setattr(fs, "read_visible", read_with_denial)
+    limits = SourceLimits()
+
+    await _rules_for(viking_fs, fs=fs)._collect_sources(
+        RuleCompileRequest(sources=[{"resource_uri": root}]), ctx, limits
+    )
+
+    assert limits.unreadable == [denied]
+
+
+# T2-13: the extension check cuts the whole URI at the first "#" or "?", so a
+# refusal by extension is not proof of a binary file when the URI holds one.
+
+
+async def _compile_fail_policy(rules, root, ctx, monkeypatch):
+    class _Tracker:
+        patch_task = AsyncMock()
+
+    monkeypatch.setattr("openviking.service.rule.service.get_task_tracker", lambda: _Tracker())
+    monkeypatch.setattr(rules, "_ensure_rule_directories", AsyncMock())
+    with pytest.raises(InvalidArgumentError, match="source limits exceeded"):
+        await rules._compile(
+            RuleCompileRequest(sources=[{"resource_uri": root}]),
+            ctx=ctx,
+            task_id="rul_ambiguous_name",
+            source_limits=SourceLimits(),
+        )
+
+
+@pytest.mark.parametrize(
+    ("uri", "expected"),
+    [
+        ("viking://resources/a/policy.pdf#revision.md", True),
+        ("viking://resources/manual.pdf#draft/retention.md", True),
+        ("viking://resources/policy.pdf?revision.md", True),
+        ("viking://resources/a/fig.png", False),
+        ("viking://resources/notes.md", False),
+    ],
+)
+def test_uri_may_hide_extension(uri, expected):
+    from openviking.service.rule import service as rule_service
+
+    assert rule_service._uri_may_hide_extension(uri) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name",
+    ["policy.pdf#revision.md", "manual.pdf#draft/retention.md", "policy.pdf?revision.md"],
+)
+async def test_ambiguous_name_refused_by_extension_goes_to_unreadable(tmp_path, monkeypatch, name):
+    ctx = _ctx()
+    root = "viking://resources/ambiguous"
+    rules_uri = f"{root}/rules.md"
+    hidden_uri = f"{root}/{name}"
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(rules_uri, "Record decisions.", ctx=ctx)
+    await viking_fs.write_file_bytes(hidden_uri, b"Keep logs.", ctx=ctx)
+    rules = _rules_for(viking_fs, rules_config=RulesConfig(on_source_limit="fail"))
+    limits = SourceLimits()
+
+    text, _ = await rules._collect_sources(
+        RuleCompileRequest(sources=[{"resource_uri": root}]), ctx, limits
+    )
+
+    assert text == f"## Source: {rules_uri}\nRecord decisions."
+    assert limits.unreadable == [hidden_uri]
+    assert limits.binary == []
+    assert limits.limited is True
+    await _compile_fail_policy(rules, root, ctx, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_hash_named_single_file_refused_by_extension_goes_to_unreadable(tmp_path):
+    ctx = _ctx()
+    uri = "viking://resources/notes.pdf#v2.md"
+    viking_fs = local_viking_fs(tmp_path / "agfs")
+    await viking_fs.write_file(uri, "Keep logs.", ctx=ctx)
+    limits = SourceLimits()
+
+    with pytest.raises(InvalidArgumentError, match="readable text"):
+        await _rules_for(viking_fs)._collect_sources(
+            RuleCompileRequest(sources=[{"resource_uri": uri}]), ctx, limits
+        )
+    assert limits.unreadable == [uri]
+    assert limits.binary == []
