@@ -4236,6 +4236,21 @@
           "default": null,
           "description": "Optional VLM used to compile source material into rules"
         },
+        "compiler_batch_tokens": {
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "minimum": 256
+            }
+          ],
+          "default": 0,
+          "description": "Target tokens of instruction and source text per rule compile batch: 0 keeps the batches sized by the context window; a value of at least 256 splits source text at Markdown section boundaries and keeps tables and code blocks whole",
+          "minimum": 0,
+          "title": "Compiler Batch Tokens",
+          "type": "integer"
+        },
         "compiler_context_window": {
           "default": 0,
           "description": "Compiler model context window in tokens; 0 auto-detects it from the model configuration and falls back to a conservative default",

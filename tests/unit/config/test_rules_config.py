@@ -176,3 +176,24 @@ def test_rule_compiler_context_window_rejects_too_small_value():
 def test_rule_cleanup_config_rejects_invalid_values(field, value):
     with pytest.raises(ValueError):
         OpenVikingConfig.from_dict({"rules": {field: value}})
+
+
+def test_compiler_batch_tokens_default_zero():
+    assert OpenVikingConfig.from_dict({}).rules.compiler_batch_tokens == 0
+
+
+@pytest.mark.parametrize("value", [0, 256, 8000])
+def test_compiler_batch_tokens_accepts_zero_and_minimum(value):
+    config = OpenVikingConfig.from_dict({"rules": {"compiler_batch_tokens": value}})
+    assert config.rules.compiler_batch_tokens == value
+
+
+@pytest.mark.parametrize("value", [1, 100, 255])
+def test_compiler_batch_tokens_rejects_below_minimum(value):
+    with pytest.raises(ValueError, match="compiler_batch_tokens"):
+        OpenVikingConfig.from_dict({"rules": {"compiler_batch_tokens": value}})
+
+
+def test_compiler_batch_tokens_schema_states_allowed_values():
+    schema = OpenVikingConfig.model_json_schema()["$defs"]["RulesConfig"]["properties"]
+    assert schema["compiler_batch_tokens"]["anyOf"] == [{"const": 0}, {"minimum": 256}]

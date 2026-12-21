@@ -1,10 +1,14 @@
 import gzip
 import random
+from types import SimpleNamespace
 
 import pytest
 
+from openviking.server.identity import RequestContext, Role
 from openviking.service.rule import source_limits
+from openviking.service.rule.service import RuleCompileRequest, RuleService
 from openviking.service.rule.source_limits import SourceLimits, SourceText, source_limit_policy
+from openviking_cli.session.user_id import UserIdentifier
 
 
 def test_empty_source_limits_report():
@@ -147,3 +151,59 @@ def test_looks_binary_text_flags_utf16_and_utf32():
     assert not looks_binary_text("ÿþAB")
     # Limit of the rule: UTF-16 text without a zero byte decodes without NUL.
     assert not looks_binary_text(_decode_like_viking_fs("\ufeff中文".encode("utf-16-le")))
+
+
+def test_source_text_chunks_match_text():
+    limits = SourceLimits()
+    source = SourceText(10_000, limits)
+    source.add("viking://resources/guide/a.md", "First file.")
+    source.add("viking://resources/guide/b.md", "Second file.")
+
+    assert source.chunks == [
+        "## Source: viking://resources/guide/a.md\nFirst file.",
+        "## Source: viking://resources/guide/b.md\nSecond file.",
+    ]
+    assert "\n\n".join(source.chunks) == source.text
+
+
+@pytest.mark.asyncio
+async def test_collect_sources_wraps_source_chunks():
+    files = {
+        "viking://resources/guide": [
+            ("viking://resources/guide/a.md", "# A\nFirst file."),
+            ("viking://resources/guide/b.md", "# B\nSecond file."),
+        ],
+        "viking://resources/single.md": [("viking://resources/single.md", "# C\nThird.")],
+    }
+
+    async def read_source(uri, ctx, source):
+        for child, content in files[uri]:
+            source.add(child, content)
+
+    service = RuleService()
+    service.set_dependencies(
+        fs=SimpleNamespace(),
+        resources=SimpleNamespace(),
+        search=SimpleNamespace(),
+        vlm_resolver=SimpleNamespace(),
+        rules_config=None,
+    )
+    service._read_source = read_source
+    ctx = RequestContext(user=UserIdentifier("acme", "alice"), role=Role.USER)
+    request = RuleCompileRequest(
+        sources=[
+            {"resource_uri": "viking://resources/guide"},
+            {"resource_uri": "viking://resources/single.md"},
+        ]
+    )
+
+    chunks, chunk_uris = await service._collect_source_chunks(request, ctx, SourceLimits())
+    text, uris = await service._collect_sources(request, ctx, SourceLimits())
+
+    assert chunks == [
+        "## Source: viking://resources/guide/a.md\n# A\nFirst file.",
+        "## Source: viking://resources/guide/b.md\n# B\nSecond file.",
+        "## Source: viking://resources/single.md\n# C\nThird.",
+    ]
+    assert chunk_uris == uris == ["viking://resources/guide", "viking://resources/single.md"]
+    assert text == "\n\n".join(chunks)

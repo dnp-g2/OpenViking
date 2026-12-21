@@ -35,6 +35,8 @@ status: beta
 
 `warn` 使用可用文本继续编译，并报告触发的限制。触发限制时，`fail` 会在召回规则、调用模型或写入规则之前停止。服务端在收集来源后检查限制，因此此时可能已经导入新来源。服务端在 `ov.conf` 中的 `rules.on_source_limit` 默认为 `warn`。
 
+编译器按批次把来源文本发送给模型。每个批次被采纳的计划最多包含 64 个操作；超过此数的回答会交回模型修复，因此一个批次可能对应多次回答。默认情况下，批次大小由模型上下文窗口决定。服务端设置 `rules.compiler_batch_tokens`（默认 `0`，否则至少为 `256`）为单个批次的指令与来源文本设置较小的目标 token 数。取值大于 `0` 时，编译器只在 Markdown 标题处切分来源文本；对于超过目标大小的章节，再在空行处切分。表格（连同其单行标题）和围栏代码块保持完整，最大不超过上下文窗口允许的大小。超过目标大小且没有空行的普通文本，会在能容纳的最近换行或句末处切分。只有指令、没有来源的请求仍使用默认批次。
+
 HTTP `from[]` 每项采用以下三种形式之一：
 - 已有资源：`"viking://resources/standards"` 或 `{"resource_uri": "viking://resources/standards"}`
 - 新远程来源：`{"path": "https://example.com/standards.md"}`（字段见[资源与 Watch API](resources.md)）
@@ -100,7 +102,7 @@ curl -X POST http://localhost:1933/api/v1/compile \
 }
 ```
 
-**返回字段说明**：初始返回后台任务记录（`task_id`、`task_type`、`status`、`resource_id`、`stage`）。完成后的 `task.result` 包含 `rules_root`、`source_uris`、`plan_reason`、`batch_count`、`operations[]`、`written_uris[]`、`write_result`、`source_limits` 与 `corrections`。Rule 只接受与输入完全一致的引文。`corrections` 记录每次编译器调用（`model_calls`；`attempts[]` 含 `batch`、`attempt`、`mode`、`seconds`、`response_chars`、`problems[]`（含 `index`/`rule`/`kind`），未返回答案的调用还含 `error_type`）以及每次应用的引文纠正（`corrected_quotes[]` 含 `batch`、`attempt`、`index`、`rule`、`field`、`original`、`used`）。`mode` 为 `full` 表示请求完整计划，为 `quotes` 表示仅请求纠正引文。编译失败时，`task.result` 也包含 `source_limits` 与 `corrections`。常见错误：`400 INVALID_ARGUMENT`（缺少输入、超长文本、未知字段）。来源检查在返回 `202` 之后的后台任务中进行：媒体来源，以及跳过二进制文件后没有可读文本的来源，会使任务失败。后台失败记录在 `task.error`，错误码为 `RULE_COMPILE_FAILED`。
+**返回字段说明**：初始返回后台任务记录（`task_id`、`task_type`、`status`、`resource_id`、`stage`）。完成后的 `task.result` 包含 `rules_root`、`source_uris`、`plan_reason`、`batch_count`、`batches[]`、`operations[]`、`written_uris[]`、`write_result`、`source_limits` 与 `corrections`。Rule 只接受与输入完全一致的引文。`corrections` 记录每次编译器调用（`model_calls`；`attempts[]` 含 `batch`、`attempt`、`mode`、`seconds`、`response_chars`、`problems[]`（含 `index`/`rule`/`kind`），完整计划回答还含 `raw_mutations`（回答中的操作数，无法计数时为 `null`），未返回答案的调用还含 `error_type`）以及每次应用的引文纠正（`corrected_quotes[]` 含 `batch`、`attempt`、`index`、`rule`、`field`、`original`、`used`）。`mode` 为 `full` 表示请求完整计划，为 `quotes` 表示仅请求纠正引文。`batches[]` 每个批次一项：`batch`、`source_tokens`（估算值）、`first_heading`（批次中第一个 Markdown 标题，没有标题时为 `null`）、`operations`（采纳计划中的操作数）、`max_answer_operations`（该批次任一完整计划回答中的最大操作数，无法计数时为 `null`）、`saturated`（当 `max_answer_operations` 为 `null` 或不少于 64，或批次说明包含 `NOT COVERED:` 时为 `true`，表示该批次可能遗漏了要求）、`protected_block_cut`（表格或代码块超过上下文窗口允许的大小而被切分时为 `true`）、`seconds` 与 `reason`。编译失败时，`task.result` 也包含 `source_limits` 与 `corrections`。常见错误：`400 INVALID_ARGUMENT`（缺少输入、超长文本、未知字段）。来源检查在返回 `202` 之后的后台任务中进行：媒体来源，以及跳过二进制文件后没有可读文本的来源，会使任务失败。后台失败记录在 `task.error`，错误码为 `RULE_COMPILE_FAILED`。
 
 `task.result.source_limits` 包含以下字段：
 

@@ -1333,7 +1333,7 @@ async def test_compile_uses_search_pipeline_to_select_existing_rules(monkeypatch
         lambda: _Tracker(),
     )
     monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
-    monkeypatch.setattr(service, "_collect_sources", AsyncMock(return_value=("", [])))
+    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=([], [])))
     monkeypatch.setattr(service, "_recall_scenarios", recall_scenarios)
     monkeypatch.setattr(
         service,
@@ -2151,7 +2151,7 @@ async def test_compile_repeats_source_scope_instruction_in_every_model_batch(mon
         lambda: _Tracker(),
     )
     monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
-    monkeypatch.setattr(service, "_collect_sources", AsyncMock(return_value=(source, [])))
+    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=([source], [])))
     monkeypatch.setattr(
         service,
         "_find_relevant_rules",
@@ -2194,8 +2194,8 @@ async def test_compile_batches_sequentially_and_writes_once(monkeypatch):
     instruction = "A policy paragraph requiring confirmation.\n\n" * 400
     monkeypatch.setattr(
         service,
-        "_collect_sources",
-        AsyncMock(return_value=("", [])),
+        "_collect_source_chunks",
+        AsyncMock(return_value=([], [])),
     )
     monkeypatch.setattr(service, "_recall_scenarios", AsyncMock(return_value=[]))
     monkeypatch.setattr(service, "_load_rules_for_scenarios", AsyncMock(return_value=[]))
@@ -2307,7 +2307,7 @@ async def test_compile_does_not_carry_archived_rules_into_later_batches(monkeypa
         lambda: _Tracker(),
     )
     monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
-    monkeypatch.setattr(service, "_collect_sources", AsyncMock(return_value=("", [])))
+    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=([], [])))
     monkeypatch.setattr(service, "_compiler_prompt_token_limit", lambda _: 8_000)
     monkeypatch.setattr(
         "openviking.service.rule.service._build_material_batches",
@@ -2384,8 +2384,8 @@ async def test_compile_does_not_write_when_a_later_batch_fails(monkeypatch):
     monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
     monkeypatch.setattr(
         service,
-        "_collect_sources",
-        AsyncMock(return_value=("", [])),
+        "_collect_source_chunks",
+        AsyncMock(return_value=([], [])),
     )
     monkeypatch.setattr(service, "_recall_scenarios", AsyncMock(return_value=[]))
     monkeypatch.setattr(service, "_load_rules_for_scenarios", AsyncMock(return_value=[]))
@@ -3337,3 +3337,338 @@ async def test_hash_named_single_file_refused_by_extension_goes_to_unreadable(tm
         )
     assert limits.unreadable == [uri]
     assert limits.binary == []
+
+
+class _SectionTracker:
+    patch_task = AsyncMock()
+
+
+def _section_service(monkeypatch, *, batch_tokens, compiler=None, fs=None):
+    fs = fs or _FS()
+    service = RuleService()
+    service.set_dependencies(
+        fs=fs,
+        resources=SimpleNamespace(),
+        search=SimpleNamespace(),
+        vlm_resolver=SimpleNamespace(get_vlm=AsyncMock(return_value=compiler or SimpleNamespace())),
+        rules_config=RulesConfig(compiler_batch_tokens=batch_tokens),
+    )
+    monkeypatch.setattr(
+        "openviking.service.rule.service.get_task_tracker",
+        lambda: _SectionTracker(),
+    )
+    monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_find_relevant_rules",
+        AsyncMock(return_value=SimpleNamespace(scenarios=[], selected=[])),
+    )
+    fixed = estimate_text_tokens(
+        service._render_compile_prompt(
+            instruction="", source_text="", scenario_data=[], rule_data=[]
+        )
+    )
+    monkeypatch.setattr(service, "_compiler_prompt_token_limit", lambda _: fixed + 40_000)
+    return service, fs
+
+
+def _section_chunks(count=4, words=300):
+    return [
+        f"## Source: viking://resources/doc.md\n# Part {index}\n\n"
+        + " ".join([f"w{index}"] * words)
+        for index in range(count)
+    ]
+
+
+def _section_uncertain(quote):
+    return {
+        "operation": "UNCERTAIN",
+        "evidence_spans": [quote],
+        "reason_code": "ambiguous",
+        "reason": "not clear",
+    }
+
+
+@pytest.mark.asyncio
+async def test_compile_uses_section_batches_when_configured(monkeypatch):
+    service, fs = _section_service(monkeypatch, batch_tokens=400)
+    chunks = _section_chunks()
+    monkeypatch.setattr(
+        service,
+        "_collect_source_chunks",
+        AsyncMock(return_value=(chunks, ["viking://resources/doc.md"])),
+    )
+    seen: list[str] = []
+
+    async def build_plan(**kwargs):
+        seen.append(kwargs["source_text"])
+        if len(seen) == 1:
+            return RuleCompilePlan(
+                mutations=[
+                    RuleMutation(
+                        operation="NEW",
+                        record=_record(),
+                        scenario=RuleScenarioRef(name="Docs", description="Doc rules."),
+                        evidence_spans=["# Part 0"],
+                    )
+                ],
+                reason="created",
+            )
+        return RuleCompilePlan(mutations=[], reason="nothing")
+
+    monkeypatch.setattr(service, "_build_compile_plan", build_plan)
+
+    result = await service._compile(
+        RuleCompileRequest(sources=[{"resource_uri": "viking://resources/doc.md"}]),
+        ctx=_ctx(),
+        task_id="rul_sections",
+    )
+
+    assert result["batch_count"] == len(seen) > 1
+    assert "".join(seen) == "\n\n".join(chunks)
+    for index in range(4):
+        assert sum(f"# Part {index}" in text for text in seen) == 1
+    assert fs.batch is not None
+
+
+@pytest.mark.asyncio
+async def test_compile_setting_zero_keeps_token_batches(monkeypatch):
+    service, _ = _section_service(monkeypatch, batch_tokens=0)
+    chunks = _section_chunks()
+    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=(chunks, [])))
+    monkeypatch.setattr(
+        "openviking.service.rule.service._build_section_batches",
+        Mock(side_effect=AssertionError("section splitter used")),
+    )
+    calls = []
+
+    def token_batches(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _build_material_batches(*args, **kwargs)
+
+    monkeypatch.setattr("openviking.service.rule.service._build_material_batches", token_batches)
+    seen: list[str] = []
+
+    async def build_plan(**kwargs):
+        seen.append(kwargs["source_text"])
+        return RuleCompilePlan(mutations=[])
+
+    monkeypatch.setattr(service, "_build_compile_plan", build_plan)
+
+    result = await service._compile(
+        RuleCompileRequest(sources=[{"resource_uri": "viking://resources/doc.md"}]),
+        ctx=_ctx(),
+        task_id="rul_zero",
+    )
+
+    assert len(calls) == 1
+    assert seen == [part for _, part in _build_material_batches(*calls[0][0], **calls[0][1])]
+    assert "".join(seen) == "\n\n".join(chunks)
+    assert result["batches"][0]["first_heading"] == "# Part 0"
+
+
+@pytest.mark.asyncio
+async def test_compile_instruction_only_uses_token_batches(monkeypatch):
+    service, _ = _section_service(monkeypatch, batch_tokens=8_000)
+    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=([], [])))
+    monkeypatch.setattr(
+        "openviking.service.rule.service._build_section_batches",
+        Mock(side_effect=AssertionError("section splitter used")),
+    )
+    monkeypatch.setattr(
+        service, "_build_compile_plan", AsyncMock(return_value=RuleCompilePlan(mutations=[]))
+    )
+
+    result = await service._compile(
+        RuleCompileRequest(instruction="Always confirm deletes."),
+        ctx=_ctx(),
+        task_id="rul_instruction_only",
+    )
+
+    assert result["batch_count"] == 1
+
+
+async def _run_section_compile(monkeypatch, answers, *, chunks=None, batch_tokens=400):
+    answers = list(answers)
+    prompts: list[str] = []
+
+    async def complete(*, prompt, thinking):
+        prompts.append(prompt)
+        answer = answers.pop(0)
+        return answer if isinstance(answer, str) else json.dumps(answer)
+
+    compiler = SimpleNamespace(get_completion_async=AsyncMock(side_effect=complete))
+    service, fs = _section_service(monkeypatch, batch_tokens=batch_tokens, compiler=compiler)
+    chunks = chunks or _section_chunks()
+    monkeypatch.setattr(
+        service,
+        "_collect_source_chunks",
+        AsyncMock(return_value=(chunks, ["viking://resources/doc.md"])),
+    )
+    result = await service._compile(
+        RuleCompileRequest(sources=[{"resource_uri": "viking://resources/doc.md"}]),
+        ctx=_ctx(),
+        task_id="rul_section_result",
+    )
+    return result, prompts, fs
+
+
+@pytest.mark.asyncio
+async def test_compile_result_lists_batches(monkeypatch):
+    answers = [
+        {"mutations": [_section_uncertain(f"# Part {index}")], "reason": f"batch {index}"}
+        for index in range(4)
+    ]
+
+    result, prompts, _ = await _run_section_compile(monkeypatch, answers)
+
+    batches = result["batches"]
+    assert len(batches) == result["batch_count"] == len(prompts) == 4
+    for index, entry in enumerate(batches):
+        assert set(entry) == {
+            "batch",
+            "source_tokens",
+            "first_heading",
+            "operations",
+            "max_answer_operations",
+            "saturated",
+            "protected_block_cut",
+            "seconds",
+            "reason",
+        }
+        assert entry["batch"] == index + 1
+        assert entry["first_heading"] == f"# Part {index}"
+        assert entry["operations"] == 1
+        assert entry["max_answer_operations"] == 1
+        assert entry["saturated"] is False
+        assert entry["protected_block_cut"] is False
+        assert entry["reason"] == f"batch {index}"
+        assert entry["source_tokens"] > 0
+        assert entry["seconds"] >= 0
+    assert all(attempt["raw_mutations"] == 1 for attempt in result["corrections"]["attempts"])
+
+
+@pytest.mark.asyncio
+async def test_compile_batch_records_oversized_answer(monkeypatch):
+    chunks = _section_chunks(count=1)
+    too_many = {"mutations": [_section_uncertain("# Part 0")] * 65, "reason": "too many"}
+    enough = {"mutations": [_section_uncertain("# Part 0")] * 64, "reason": "NOT COVERED: rest"}
+
+    result, _, _ = await _run_section_compile(
+        monkeypatch, [too_many, enough], chunks=chunks, batch_tokens=8_000
+    )
+
+    entry = result["batches"][0]
+    assert entry["max_answer_operations"] == 65
+    assert entry["operations"] == 64
+    assert entry["saturated"] is True
+    assert [attempt["raw_mutations"] for attempt in result["corrections"]["attempts"]] == [65, 64]
+
+
+@pytest.mark.asyncio
+async def test_compile_quote_across_batches_fails_validation(monkeypatch):
+    chunks = _section_chunks(count=2)
+    crossing = " ".join(["w0"] * 3) + "\n\n## Source"
+    bad = {"mutations": [_section_uncertain(crossing)], "reason": "crossing"}
+
+    with pytest.raises(VLMFailedError):
+        await _run_section_compile(monkeypatch, [bad, bad, bad], chunks=chunks)
+
+
+@pytest.mark.asyncio
+async def test_compile_uncountable_answer_marks_batch_unknown(monkeypatch):
+    chunks = _section_chunks(count=1)
+    valid = {"mutations": [_section_uncertain("# Part 0")], "reason": "ok"}
+
+    result, _, _ = await _run_section_compile(
+        monkeypatch, ["no plan here", valid], chunks=chunks, batch_tokens=8_000
+    )
+
+    entry = result["batches"][0]
+    assert entry["max_answer_operations"] is None
+    assert entry["saturated"] is True
+    assert entry["operations"] == 1
+    assert [attempt["raw_mutations"] for attempt in result["corrections"]["attempts"]] == [None, 1]
+
+
+@pytest.mark.asyncio
+async def test_compile_does_not_reuse_staged_archived_rule_id(monkeypatch):
+    service, fs = _section_service(monkeypatch, batch_tokens=400)
+    chunks = _section_chunks(count=3)
+    monkeypatch.setattr(
+        service,
+        "_collect_source_chunks",
+        AsyncMock(return_value=(chunks, ["viking://resources/doc.md"])),
+    )
+    plans = [
+        RuleCompilePlan(
+            mutations=[
+                RuleMutation(
+                    operation="NEW",
+                    record=_record("shared-name"),
+                    scenario=RuleScenarioRef(name="Docs", description="Doc rules."),
+                    evidence_spans=["# Part 0"],
+                )
+            ]
+        ),
+        RuleCompilePlan(
+            mutations=[
+                RuleMutation(
+                    operation="REPLACE",
+                    target_ids=["shared-name"],
+                    record=_record("replacement"),
+                    evidence_spans=["# Part 1"],
+                )
+            ]
+        ),
+        RuleCompilePlan(
+            mutations=[
+                RuleMutation(
+                    operation="NEW",
+                    record=_record("shared-name"),
+                    scenario=RuleScenarioRef(name="Docs", description="Doc rules."),
+                    evidence_spans=["# Part 2"],
+                )
+            ]
+        ),
+    ]
+    monkeypatch.setattr(service, "_build_compile_plan", AsyncMock(side_effect=plans))
+
+    result = await service._compile(
+        RuleCompileRequest(sources=[{"resource_uri": "viking://resources/doc.md"}]),
+        ctx=_ctx(),
+        task_id="rul_staged_ids",
+    )
+
+    assert result["batch_count"] == 3
+    rule_writes = {
+        operation["uri"]: operation["content"]
+        for operation in fs.batch["operations"]
+        if not operation["uri"].endswith("/abstract.md")
+    }
+    archived = [uri for uri, content in rule_writes.items() if "status: archived" in content]
+    active_shared = [
+        uri
+        for uri, content in rule_writes.items()
+        if "status: active" in content and "name: shared-name" in content
+    ]
+    assert len(archived) == 1
+    assert len(active_shared) == 1
+    assert archived[0] != active_shared[0]
+
+
+@pytest.mark.asyncio
+async def test_compile_answer_without_mutation_list_is_uncountable(monkeypatch):
+    chunks = _section_chunks(count=1)
+    valid = {"mutations": [_section_uncertain("# Part 0")], "reason": "ok"}
+
+    result, _, _ = await _run_section_compile(
+        monkeypatch,
+        [{"operations": [], "reason": "wrong key"}, valid],
+        chunks=chunks,
+        batch_tokens=8_000,
+    )
+
+    assert [attempt["raw_mutations"] for attempt in result["corrections"]["attempts"]] == [None, 1]
+    assert result["batches"][0]["max_answer_operations"] is None
+    assert result["batches"][0]["saturated"] is True

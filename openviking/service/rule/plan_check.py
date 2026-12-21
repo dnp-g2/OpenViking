@@ -47,6 +47,10 @@ def suggest_source_quote(quote: str, texts: Sequence[str]) -> str | None:
     return found[0] if len(set(found)) == 1 else None
 
 
+NO_MUTATION_COUNT = object()
+"""Marks an attempt that is not a full-plan answer, so it has no mutation count."""
+
+
 @dataclass
 class CompileCorrections:
     attempts: list[dict[str, Any]] = field(default_factory=list)
@@ -63,6 +67,7 @@ class CompileCorrections:
         problems: Sequence[PlanProblem] = (),
         changes: Sequence[dict[str, Any]] = (),
         error_type: str | None = None,
+        raw_mutations: int | None | object = NO_MUTATION_COUNT,
     ) -> None:
         row = {
             "batch": batch,
@@ -77,6 +82,8 @@ class CompileCorrections:
         }
         if error_type is not None:
             row["error_type"] = error_type
+        if raw_mutations is not NO_MUTATION_COUNT:
+            row["raw_mutations"] = raw_mutations
         self.attempts.append(row)
         self.corrected_quotes.extend(
             {"batch": batch, "attempt": attempt, **change} for change in changes

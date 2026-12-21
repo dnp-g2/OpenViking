@@ -77,6 +77,11 @@ class SourceText:
         return self.budget - self._used
 
     @property
+    def chunks(self) -> list[str]:
+        """Return the per-file chunks, each with its source header, as kept."""
+        return list(self._chunks)
+
+    @property
     def text(self) -> str:
         # Join file chunks after slicing so the separators do not use this source's budget.
         return "\n\n".join(self._chunks)

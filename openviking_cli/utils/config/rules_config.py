@@ -39,6 +39,16 @@ class RulesConfig(BaseModel):
             "configuration and falls back to a conservative default"
         ),
     )
+    compiler_batch_tokens: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Target tokens of instruction and source text per rule compile batch: 0 keeps "
+            "the batches sized by the context window; a value of at least 256 splits "
+            "source text at Markdown section boundaries and keeps tables and code blocks whole"
+        ),
+        json_schema_extra={"anyOf": [{"const": 0}, {"minimum": 256}]},
+    )
     jev_rule_matcher: Optional[JevConfig] = Field(
         default=None,
         description="Optional Jev Noul model for independent rule applicability scoring",
@@ -61,6 +71,8 @@ class RulesConfig(BaseModel):
     def validate_rules_config(self) -> "RulesConfig":
         if 0 < self.compiler_context_window < 2048:
             raise ValueError("rules.compiler_context_window must be 0 or at least 2048")
+        if 0 < self.compiler_batch_tokens < 256:
+            raise ValueError("rules.compiler_batch_tokens must be 0 or at least 256")
         return self
 
     def get_compiler(self) -> Optional[VLMConfig]:

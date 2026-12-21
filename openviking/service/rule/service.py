@@ -39,6 +39,7 @@ from openviking.service.rule.jev import (
     ScenarioJevClient,
 )
 from openviking.service.rule.plan_check import (
+    NO_MUTATION_COUNT,
     CompileCorrections,
     PlanProblem,
     describe_problems,
@@ -56,7 +57,7 @@ from openviking.service.task.tracker import TaskRecord, TaskStatus, get_task_tra
 from openviking.service.task.work_index import bind_task_context, detach_task_context
 from openviking.session.memory.utils.memory_fields import strip_memory_fields_trailer
 from openviking.utils.time_utils import get_current_timestamp, parse_iso_datetime
-from openviking.utils.token_estimation import estimate_text_tokens
+from openviking.utils.token_estimation import estimate_text_token_units, estimate_text_tokens
 from openviking_cli.exceptions import (
     InvalidArgumentError,
     NotFoundError,
@@ -259,6 +260,366 @@ def _build_material_batches(
             raise InvalidArgumentError("rule compiler input budget is too small")
         batches.append(("".join(parts["instruction"]), "".join(parts["source"])))
     return batches
+
+
+_HEADING_LINE = re.compile(r"#{1,6}[ \t]")
+_FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})")
+_HEADINGS_AND_BLANKS = frozenset({"heading", "blank"})
+
+
+@dataclass
+class SectionBatch:
+    """One compile batch from the section splitter; ``source`` is an exact slice of the input."""
+
+    instruction: str
+    source: str
+    protected_block_cut: bool = False
+    first_heading: str | None = None
+
+
+@dataclass
+class _Line:
+    text: str
+    kind: str
+    # A Markdown heading of the document itself, not the generated source header.
+    document_heading: bool = False
+    # Fence lines: which fence they belong to, and whether this line closes it.
+    fence_id: int = -1
+    fence_end: bool = False
+
+
+@dataclass
+class _SectionPiece:
+    text: str
+    alone: bool = False
+    cut: bool = False
+    heading: str | None = None
+
+
+def _tag_lines(text: str) -> list[_Line]:
+    """Split text into lines and tag each as heading, fence, table, blank or text."""
+    lines: list[_Line] = []
+    fence: tuple[str, int] | None = None
+    fence_id = -1
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if fence is not None:
+            char, length = fence
+            closes = bool(re.fullmatch(rf" {{0,3}}{re.escape(char)}{{{length},}}[ \t]*", body))
+            lines.append(_Line(line, "fence", fence_id=fence_id, fence_end=closes))
+            if closes:
+                fence = None
+            continue
+        opening = _FENCE_OPEN.match(body)
+        if opening and opening.group(1)[0] == "`" and "`" in body[opening.end() :]:
+            # A backtick fence's info string has no backtick; this is inline code.
+            opening = None
+        if opening:
+            fence = (opening.group(1)[0], len(opening.group(1)))
+            fence_id += 1
+            lines.append(_Line(line, "fence", fence_id=fence_id))
+        elif not body.strip():
+            lines.append(_Line(line, "blank"))
+        elif _HEADING_LINE.match(body):
+            lines.append(_Line(line, "heading", document_heading=True))
+        elif body.lstrip().startswith("|"):
+            lines.append(_Line(line, "table"))
+        else:
+            lines.append(_Line(line, "text"))
+    return lines
+
+
+def _chunk_lines(chunk: str, *, separator: str) -> list[_Line]:
+    """Tag one file chunk; the separator before it is charged to the chunk's first lines."""
+    lines = _tag_lines(chunk)
+    if lines and lines[0].text.startswith("## Source: "):
+        lines[0].document_heading = False
+    return _tag_lines(separator) + lines if separator else lines
+
+
+def _group_lines(lines: list[_Line], can_cut: Any) -> list[list[_Line]]:
+    """Group lines; a group of headings and blank lines only stays with what follows."""
+    groups: list[list[_Line]] = []
+    only_headings = True
+    for index, line in enumerate(lines):
+        if groups and (only_headings or not can_cut(lines, index)):
+            groups[-1].append(line)
+            only_headings = only_headings and line.kind in _HEADINGS_AND_BLANKS
+            continue
+        groups.append([line])
+        only_headings = line.kind in _HEADINGS_AND_BLANKS
+    return groups
+
+
+def _is_heading_cut(lines: list[_Line], index: int) -> bool:
+    return lines[index].kind == "heading"
+
+
+def _is_caption(lines: list[_Line], index: int) -> bool:
+    """Return True when lines[index] is a one-line paragraph."""
+    if lines[index].kind != "text":
+        return False
+    if index == 0:
+        return True
+    previous = lines[index - 1]
+    # A paragraph starts after a blank line, a heading, a table or a closed fence.
+    return previous.kind in {"blank", "heading", "table"} or (
+        previous.kind == "fence" and previous.fence_end
+    )
+
+
+def _is_block_cut(lines: list[_Line], index: int) -> bool:
+    kind = lines[index].kind
+    if kind == "blank" or lines[index - 1].kind != "blank":
+        return False
+    # Keep a one-line caption with the table that follows it after one blank line.
+    return not (kind == "table" and index >= 2 and _is_caption(lines, index - 2))
+
+
+def _protected_spans(block: list[_Line]) -> list[tuple[list[_Line], bool]]:
+    """Split a block into runs of fence or table lines (with a caption) and the text around them."""
+    spans: list[tuple[list[_Line], bool]] = []
+    current: list[_Line] = []
+    index = 0
+    while index < len(block):
+        kind = block[index].kind
+        if kind not in {"fence", "table"}:
+            current.append(block[index])
+            index += 1
+            continue
+        end = index
+        while (
+            end < len(block)
+            and block[end].kind == kind
+            and block[end].fence_id == block[index].fence_id
+        ):
+            end += 1
+        protected = block[index:end]
+        if kind == "table":
+            # Take back a one-line caption directly before the table, with at most one blank.
+            for gap in (1, 2):
+                start = index - gap
+                if (
+                    start >= 0
+                    and len(current) >= gap
+                    and _is_caption(block, start)
+                    and all(line.kind == "blank" for line in block[start + 1 : index])
+                ):
+                    protected = block[start:index] + protected
+                    del current[-gap:]
+                    break
+        if current:
+            spans.append((current, False))
+        spans.append((protected, True))
+        current = []
+        index = end
+    if current:
+        spans.append((current, False))
+    return spans
+
+
+def _lines_tokens(lines: list[_Line]) -> int:
+    return estimate_text_tokens("".join(line.text for line in lines))
+
+
+def _pieces(lines: list[_Line], max_tokens: int, *, alone: bool, cut: bool) -> list[_SectionPiece]:
+    """Make pieces of ``lines``; text over ``max_tokens`` is cut with ``_take_text_prefix``."""
+    text = "".join(line.text for line in lines)
+    headings: list[tuple[int, str]] = []
+    offset = 0
+    for line in lines:
+        if line.document_heading:
+            headings.append((offset, line.text.rstrip("\r\n")[:200]))
+        offset += len(line.text)
+    pieces: list[_SectionPiece] = []
+    start = 0
+    rest = text
+    while rest:
+        chunk, rest = _take_text_prefix(rest, max_tokens)
+        if not chunk:
+            raise InvalidArgumentError("rule compiler input budget is too small")
+        end = start + len(chunk)
+        heading = next((title for position, title in headings if start <= position < end), None)
+        pieces.append(_SectionPiece(chunk, alone=alone, cut=cut, heading=heading))
+        start = end
+    return pieces
+
+
+def _section_pieces(
+    lines: list[_Line], source_budget: int, source_hard_limit: int
+) -> list[_SectionPiece]:
+    pieces: list[_SectionPiece] = []
+    for section in _group_lines(lines, _is_heading_cut):
+        if _lines_tokens(section) <= source_budget:
+            pieces.extend(_pieces(section, source_budget, alone=False, cut=False))
+            continue
+        for block in _group_lines(section, _is_block_cut):
+            if _lines_tokens(block) <= source_budget:
+                pieces.extend(_pieces(block, source_budget, alone=False, cut=False))
+                continue
+            lead = 0
+            while lead < len(block) and block[lead].kind in _HEADINGS_AND_BLANKS:
+                lead += 1
+            if (
+                0 < lead < len(block)
+                and block[lead - 1].kind == "blank"
+                and any(line.kind == "heading" for line in block[:lead])
+            ):
+                rest = block[lead:]
+                if _lines_tokens(rest) <= source_budget:
+                    # Cut at the blank line after the headings; the rest then needs no cut.
+                    pieces.extend(_pieces(block[:lead], source_budget, alone=False, cut=False))
+                    pieces.extend(_pieces(rest, source_budget, alone=False, cut=False))
+                    continue
+            for span, protected in _protected_spans(block):
+                tokens = _lines_tokens(span)
+                if tokens <= source_budget or not protected:
+                    pieces.extend(_pieces(span, source_budget, alone=False, cut=False))
+                elif tokens <= source_hard_limit:
+                    pieces.extend(_pieces(span, source_hard_limit, alone=True, cut=False))
+                else:
+                    pieces.extend(_pieces(span, source_hard_limit, alone=True, cut=True))
+    return pieces
+
+
+def _build_section_batches(
+    instruction: str,
+    chunks: list[str],
+    *,
+    max_tokens: int,
+    hard_max_tokens: int,
+) -> list[SectionBatch]:
+    """Split source chunks at Markdown section boundaries into compile batches.
+
+    Sections are packed in order up to ``max_tokens``. A larger section is split at blank
+    lines; tables, table captions and fenced code stay whole up to ``hard_max_tokens``.
+    Both limits include the instruction, which every batch repeats. The blank-line
+    separator between two chunks ends the batch before it when it fits, and otherwise
+    starts the later chunk. The batch sources, concatenated, are exactly the chunks
+    joined with blank lines.
+    """
+    instruction_tokens = estimate_text_tokens(instruction) if instruction else 0
+    source_budget = max_tokens - instruction_tokens
+    source_hard_limit = max(source_budget, hard_max_tokens - instruction_tokens)
+    if instruction and source_budget < MIN_COMPILE_BATCH_TOKENS:
+        raise InvalidArgumentError("rule compiler instruction leaves no room for source material")
+    if source_budget <= 0:
+        raise InvalidArgumentError("rule compiler input budget is too small")
+
+    batches: list[SectionBatch] = []
+    group: list[_SectionPiece] = []
+    units = 0
+    closed = False
+    limit = source_budget
+
+    def fits(extra_units: int, max_tokens: int) -> bool:
+        return (units + extra_units + 3) // 4 <= max_tokens
+
+    def lead_only() -> bool:
+        # Headings and blank lines alone would make a batch with no requirement in it.
+        return all(not piece.text.strip() or piece.heading for piece in group) and all(
+            line.strip() == "" or _HEADING_LINE.match(line)
+            for piece in group
+            for line in piece.text.splitlines()
+        )
+
+    def flush() -> None:
+        nonlocal group, units, closed, limit
+        if group:
+            batches.append(
+                SectionBatch(
+                    instruction,
+                    "".join(piece.text for piece in group),
+                    any(piece.cut for piece in group),
+                    next((piece.heading for piece in group if piece.heading), None),
+                )
+            )
+        group, units, closed, limit = [], 0, False, source_budget
+
+    def pack(piece: _SectionPiece) -> None:
+        nonlocal units, closed, limit
+        piece_units = estimate_text_token_units(piece.text)
+        if piece.alone:
+            if not (group and lead_only() and fits(piece_units, source_hard_limit)):
+                flush()
+            closed, limit = True, source_hard_limit
+        elif not piece.text.strip() and group and fits(piece_units, limit):
+            pass  # Blank lines stay with the batch before them.
+        elif closed or (group and not fits(piece_units, source_budget)):
+            flush()
+        group.append(piece)
+        units += piece_units
+
+    for index, chunk in enumerate(chunks):
+        separator = ""
+        if index:
+            # The separator ends the batch before it when it fits; else it starts the next file.
+            separator_units = estimate_text_token_units("\n\n")
+            if group and fits(separator_units, limit):
+                group.append(_SectionPiece("\n\n"))
+                units += separator_units
+            else:
+                separator = "\n\n"
+        lines = _chunk_lines(chunk, separator=separator)
+        for piece in _section_pieces(lines, source_budget, source_hard_limit):
+            pack(piece)
+    flush()
+    return batches
+
+
+def _first_headings(chunks: list[str], sources: list[str]) -> list[str | None]:
+    """Find the first document heading of each source; the sources are slices of the chunks.
+
+    Each chunk is one file, so headings are scanned per file: the generated source header and
+    lines in code fences do not count, and an open fence ends with its file.
+    """
+    headings: list[tuple[int, str]] = []
+    offset = 0
+    for chunk in chunks:
+        position = offset
+        for line in _chunk_lines(chunk, separator=""):
+            if line.document_heading:
+                headings.append((position, line.text.rstrip("\r\n")[:200]))
+            position += len(line.text)
+        offset += len(chunk) + len("\n\n")
+    result: list[str | None] = []
+    start = 0
+    index = 0
+    for source in sources:
+        end = start + len(source)
+        while index < len(headings) and headings[index][0] < start:
+            index += 1
+        found = index < len(headings) and headings[index][0] < end
+        result.append(headings[index][1] if found else None)
+        start = end
+    return result
+
+
+def _batch_report(
+    batch: int,
+    source: str,
+    plan: RuleCompilePlan,
+    corrections: CompileCorrections,
+    *,
+    protected_block_cut: bool,
+    first_heading: str | None,
+) -> dict[str, Any]:
+    attempts = [row for row in corrections.attempts if row.get("batch") == batch]
+    counts = [row["raw_mutations"] for row in attempts if "raw_mutations" in row]
+    max_answer = None if not counts or None in counts else max(counts)
+    return {
+        "batch": batch,
+        "source_tokens": estimate_text_tokens(source),
+        "first_heading": first_heading,
+        "operations": len(plan.mutations),
+        "max_answer_operations": max_answer,
+        "saturated": max_answer is None
+        or max_answer >= MAX_COMPILE_MUTATIONS
+        or "NOT COVERED:" in plan.reason,
+        "protected_block_cut": protected_block_cut,
+        "seconds": sum(float(row.get("seconds") or 0) for row in attempts),
+        "reason": plan.reason,
+    }
 
 
 class RuleResourceReference(BaseModel):
@@ -735,7 +1096,11 @@ class RuleService:
         )
         if not fail_on_limit:
             await self._ensure_rule_directories(ctx)
-        source_text, source_uris = await self._collect_sources(request, ctx, source_limits)
+        batch_tokens = _positive_int(getattr(self._rules_config, "compiler_batch_tokens", None))
+        # Instruction-only requests keep the token splitter, which can split the instruction.
+        use_sections = batch_tokens is not None and bool(request.sources)
+        source_chunks, source_uris = await self._collect_source_chunks(request, ctx, source_limits)
+        source_text = "\n\n".join(source_chunks)
         if fail_on_limit:
             # Collection may already have ingested new resources.
             if source_limits.limited:
@@ -767,11 +1132,25 @@ class RuleService:
             MIN_COMPILE_BATCH_TOKENS,
             available_material_tokens // 2,
         )
-        batches = _build_material_batches(
-            request.instruction or "",
-            source_text,
-            max_tokens=material_token_limit,
-        )
+        if use_sections and source_text:
+            section_batches = _build_section_batches(
+                request.instruction or "",
+                source_chunks,
+                max_tokens=min(batch_tokens or material_token_limit, material_token_limit),
+                hard_max_tokens=material_token_limit,
+            )
+            batches = [(item.instruction, item.source) for item in section_batches]
+            batch_meta = [
+                (item.protected_block_cut, item.first_heading) for item in section_batches
+            ]
+        else:
+            batches = _build_material_batches(
+                request.instruction or "",
+                source_text,
+                max_tokens=material_token_limit,
+            )
+            first_headings = _first_headings(source_chunks, [source for _, source in batches])
+            batch_meta = [(False, heading) for heading in first_headings]
         await tracker.patch_task(
             task_id,
             TaskPatch(stage="planning_operations"),
@@ -784,6 +1163,7 @@ class RuleService:
         accumulated_writes: dict[str, str] = {}
         operations: list[dict[str, Any]] = []
         plan_reasons: list[str] = []
+        batch_reports: list[dict[str, Any]] = []
         for batch, (batch_instruction, batch_source) in enumerate(batches, 1):
             query = "\n\n".join(part for part in (batch_instruction, batch_source[:24_000]) if part)
             matches = await self._find_relevant_rules(
@@ -838,6 +1218,10 @@ class RuleService:
                 existing_rules=list(rules_by_id.values()),
                 source_uris=source_uris,
                 ctx=ctx,
+                # Staged files are not on disk yet; their IDs must not be reused.
+                staged_ids={
+                    uri.rsplit("/", 1)[-1].removesuffix(".md") for uri in accumulated_writes
+                },
             )
             batch_scenarios = applied.pop("_scenarios")
             batch_rules = applied.pop("_rules")
@@ -860,6 +1244,16 @@ class RuleService:
             operations.extend(applied["operations"])
             if plan.reason:
                 plan_reasons.append(plan.reason)
+            batch_reports.append(
+                _batch_report(
+                    batch,
+                    batch_source,
+                    plan,
+                    corrections,
+                    protected_block_cut=batch_meta[batch - 1][0],
+                    first_heading=batch_meta[batch - 1][1],
+                )
+            )
 
         await tracker.patch_task(
             task_id,
@@ -893,10 +1287,19 @@ class RuleService:
             "corrections": corrections.to_dict(),
             "plan_reason": "\n".join(plan_reasons),
             "batch_count": len(batches),
+            "batches": batch_reports,
             "operations": operations,
             "written_uris": sorted(accumulated_writes),
             "write_result": write_result,
         }
+
+    @staticmethod
+    def _count_raw_mutations(response: Any) -> int | None:
+        """Count the mutations a full-plan answer holds, or None when it has no countable list."""
+        parsed = parse_json_from_response(response)
+        if isinstance(parsed, dict) and isinstance(parsed.get("mutations"), list):
+            return len(parsed["mutations"])
+        return None
 
     @staticmethod
     def _read_plan_answer(
@@ -1434,6 +1837,16 @@ class RuleService:
         ctx: RequestContext,
         source_limits: SourceLimits,
     ) -> tuple[str, list[str]]:
+        chunks, source_uris = await self._collect_source_chunks(request, ctx, source_limits)
+        return "\n\n".join(chunks), source_uris
+
+    async def _collect_source_chunks(
+        self,
+        request: RuleCompileRequest,
+        ctx: RequestContext,
+        source_limits: SourceLimits,
+    ) -> tuple[list[str], list[str]]:
+        """Collect source text as per-file chunks; joined with blank lines they are the source text."""
         _, resources, _ = self._dependencies()
         source_uris: list[str] = []
         for source in request.sources:
@@ -1534,10 +1947,11 @@ class RuleService:
                 source_limits.skipped.append(uri)
                 continue
             text = source.text
-            chunks.append(text)
+            # A source with no kept text still holds its place between separators.
+            chunks.extend(source.chunks or [""])
             # Charge directory separators after cutting that directory's text.
             remaining = max(0, remaining - len(text))
-        return "\n\n".join(chunks), source_uris
+        return chunks, source_uris
 
     async def _read_source(self, uri: str, ctx: RequestContext, source: SourceText) -> None:
         fs, _, _ = self._dependencies()
@@ -2048,6 +2462,7 @@ class RuleService:
             response_text = getattr(response, "content", response)
             response_chars = len(response_text) if isinstance(response_text, str) else 0
             changes = []
+            raw_mutations: int | None | object = NO_MUTATION_COUNT
             if failed_quotes:
                 mutations, changes, answer_problems = self._apply_quote_corrections(
                     response,
@@ -2060,6 +2475,7 @@ class RuleService:
             else:
                 header, mutations, read_problems = self._read_plan_answer(response)
                 answer_problems = []
+                raw_mutations = self._count_raw_mutations(response)
             plan_problems = read_problems + self._collect_plan_problems(
                 mutations,
                 material=material,
@@ -2076,6 +2492,7 @@ class RuleService:
                 response_chars=response_chars,
                 problems=problems,
                 changes=changes,
+                raw_mutations=raw_mutations,
             )
             kinds = Counter(problem.kind for problem in problems)
             log = logger.warning if problems else logger.info
@@ -2608,6 +3025,7 @@ existing_rules:
         existing_rules: list[StoredRule],
         source_uris: list[str],
         ctx: RequestContext,
+        staged_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         fs, _, _ = self._dependencies()
         root = canonical_rules_root(ctx)
@@ -2616,7 +3034,7 @@ existing_rules:
         writes: dict[str, str] = {}
         outcomes: list[dict[str, Any]] = []
         scenarios_to_write: set[str] = set()
-        reserved_ids = set(rules) | {"abstract"}
+        reserved_ids = set(rules) | {"abstract"} | (staged_ids or set())
         if any(mutation.operation in {"NEW", "REPLACE"} for mutation in plan.mutations):
             inventory = await fs.glob("*/*.md", ctx=ctx, uri=root)
             reserved_ids.update(
