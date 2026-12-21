@@ -2429,6 +2429,14 @@ meaning are more important than brevity.
 - Examples and rationales belong in body only when they help apply the constraint. They
   must not create additional obligations. Do not store incidental names, values, or
   outcomes from an example as rule defaults.
+- When the source uses a requirement keyword (MUST, MUST NOT, SHALL, SHALL NOT, REQUIRED,
+  SHOULD, SHOULD NOT, RECOMMENDED, MAY, OPTIONAL), `content` must contain the same keyword
+  for that requirement. Do not replace it with another keyword or an imperative verb.
+- When the source has numbered sections, start `body` with the section number and title
+  that contain the rule.
+- When you correct or interpret an apparent error in the source, such as a wrong
+  cross-reference or a pseudocode defect, state the source text, the problem, and your
+  interpretation in `body`. Never correct the source silently.
 - `content` is the complete, independently actionable constraint. `description` is a
   faithful one-line summary, not a weaker substitute. `body` may explain application
   but must not contradict or silently broaden `content`.
@@ -2453,9 +2461,19 @@ meaning are more important than brevity.
 - Requirements for different actors, objects, artifacts, lifecycle stages, or
   independently evaluated table rows are normally separate rules and separate RULE
   records, even when located in one paragraph or under one heading.
+- For each table, decide with this test: can a person use one row alone to complete a task?
+  If yes, the rows are independent requirements, such as a different duty for each type of
+  system: make one rule per row. If no, because a task needs the whole table, such as a
+  list of codes, character substitutions, or allowed values: make one rule for the table
+  and put every row in its `content`. This test has priority over the previous point.
 - Every resulting RULE record must contain a complete rule. Repeat necessary shared
   context in each RULE record instead of depending on sibling RULE records or source
   ordering.
+- Return at most 64 mutations in total. Every operation counts, including UNCERTAIN.
+- Never join independent rules, and never omit a rule silently, to stay within this limit.
+- If 64 mutations are not enough, return mandatory requirements (MUST, SHALL, REQUIRED)
+  first. Then start the top-level `reason` with "NOT COVERED:" and list the section and
+  subject of every requirement that you left out. Keep `reason` within 2,000 characters.
 
 4. Lifecycle decision by meaning, not keyword or topic similarity
 - Consider every supplied active or paused RULE record before choosing NEW. Archived
@@ -2509,6 +2527,11 @@ meaning are more important than brevity.
 - Evidence is not merely a related sentence. Do not cite headings alone when a body or
   table cell establishes the obligation. Include the relevant heading or table labels
   together with the normative text when they determine its meaning.
+- Every quotation must match the source character by character, including line breaks,
+  spaces, punctuation, and Markdown marks such as backticks, underscores, and asterisks.
+  Write a source line break as \\n in the JSON string. Never join lines, remove marks,
+  shorten with an ellipsis, or correct spelling. To reduce errors, prefer a quotation
+  within one source line, and use several evidence_spans when the text has several lines.
 - NEW and REPLACE applicability must have `applicability_evidence`: an exact source
   quotation supporting every non-empty applies_when or meaningful exception.
 - UPDATE may use `applicability_evidence` value `existing:<primary_atomic_id>` only when
@@ -2533,6 +2556,9 @@ meaning are more important than brevity.
 - Only NEW may include a non-null `scenario`. Every other operation must set `scenario` to null.
 - UPDATE and REPLACE return complete final records, never deltas. Do not add schema
   fields. Return JSON only, with no Markdown or commentary.
+- Before you return the JSON, read the source again from start to end. Make sure that a
+  RULE record or an UNCERTAIN mutation covers every MUST, MUST NOT, SHALL, SHALL NOT, and
+  REQUIRED, or that "NOT COVERED:" lists it. Compare every quotation with the source again.
 
 Return JSON only with this shape:
 {{
