@@ -264,6 +264,8 @@ def _build_material_batches(
 
 _HEADING_LINE = re.compile(r"#{1,6}[ \t]")
 _FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})")
+# str.splitlines() also splits at form feeds and other characters that Markdown keeps in a line.
+_LINES = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _HEADINGS_AND_BLANKS = frozenset({"heading", "blank"})
 
 
@@ -275,6 +277,8 @@ class SectionBatch:
     source: str
     protected_block_cut: bool = False
     first_heading: str | None = None
+    # Only white space and generated source headers: nothing to compile.
+    empty: bool = False
 
 
 @dataclass
@@ -296,6 +300,8 @@ class _SectionPiece:
     heading: str | None = None
     # A heading line starts in this piece; the generated source header counts here.
     has_heading: bool = False
+    # Only white space and generated source headers.
+    empty: bool = False
 
 
 def _tag_lines(text: str) -> list[_Line]:
@@ -303,7 +309,7 @@ def _tag_lines(text: str) -> list[_Line]:
     lines: list[_Line] = []
     fence: tuple[str, int] | None = None
     fence_id = -1
-    for line in text.splitlines(keepends=True):
+    for line in _LINES.findall(text):
         body = line.rstrip("\r\n")
         if fence is not None:
             char, length = fence
@@ -434,6 +440,10 @@ def _pieces(lines: list[_Line], max_tokens: int, *, alone: bool, cut: bool) -> l
             title = line.text.rstrip("\r\n")[:200] if line.document_heading else None
             headings.append((offset, title))
         offset += len(line.text)
+    empty = all(
+        line.kind == "blank" or (line.kind == "heading" and not line.document_heading)
+        for line in lines
+    )
     pieces: list[_SectionPiece] = []
     start = 0
     rest = text
@@ -445,10 +455,27 @@ def _pieces(lines: list[_Line], max_tokens: int, *, alone: bool, cut: bool) -> l
         titles = [title for position, title in headings if start <= position < end]
         heading = next((title for title in titles if title), None)
         pieces.append(
-            _SectionPiece(chunk, alone=alone, cut=cut, heading=heading, has_heading=bool(titles))
+            _SectionPiece(
+                chunk,
+                alone=alone,
+                cut=cut,
+                heading=heading,
+                has_heading=bool(titles),
+                empty=empty or not chunk.strip(),
+            )
         )
         start = end
     return pieces
+
+
+def _source_header_end(lines: list[_Line]) -> int:
+    """Return how many lines the generated source header takes, with blank lines before it."""
+    for index, line in enumerate(lines):
+        if line.kind == "heading":
+            return 0 if line.document_heading else index + 1
+        if line.kind != "blank":
+            break
+    return 0
 
 
 def _section_pieces(
@@ -459,6 +486,12 @@ def _section_pieces(
         if _lines_tokens(section) <= source_budget:
             pieces.extend(_pieces(section, source_budget, alone=False, cut=False))
             continue
+        header = _source_header_end(section)
+        if 0 < header < len(section) and _lines_tokens(section[header:]) <= source_budget:
+            # The generated header must not cut a section that fits without it.
+            pieces.extend(_pieces(section[:header], source_budget, alone=False, cut=False))
+            pieces.extend(_pieces(section[header:], source_budget, alone=False, cut=False))
+            continue
         for block in _group_lines(section, _is_block_cut):
             if _lines_tokens(block) <= source_budget:
                 pieces.extend(_pieces(block, source_budget, alone=False, cut=False))
@@ -466,17 +499,21 @@ def _section_pieces(
             lead = 0
             while lead < len(block) and block[lead].kind in _HEADINGS_AND_BLANKS:
                 lead += 1
-            if (
-                0 < lead < len(block)
-                and block[lead - 1].kind == "blank"
-                and any(line.kind == "heading" for line in block[:lead])
-            ):
-                rest = block[lead:]
-                if _lines_tokens(rest) <= source_budget:
-                    # Cut at the blank line after the headings; the rest then needs no cut.
-                    pieces.extend(_pieces(block[:lead], source_budget, alone=False, cut=False))
-                    pieces.extend(_pieces(rest, source_budget, alone=False, cut=False))
-                    continue
+            # Cut after the source header or after all headings; the rest then needs no cut.
+            split = next(
+                (
+                    end
+                    for end in (_source_header_end(block), lead)
+                    if 0 < end < len(block)
+                    and any(line.kind == "heading" for line in block[:end])
+                    and _lines_tokens(block[end:]) <= source_budget
+                ),
+                0,
+            )
+            if split:
+                pieces.extend(_pieces(block[:split], source_budget, alone=False, cut=False))
+                pieces.extend(_pieces(block[split:], source_budget, alone=False, cut=False))
+                continue
             for span, protected in _protected_spans(block):
                 tokens = _lines_tokens(span)
                 if tokens <= source_budget or not protected:
@@ -521,12 +558,13 @@ def _build_section_batches(
     def fits(extra_units: int, max_tokens: int) -> bool:
         return (units + extra_units + 3) // 4 <= max_tokens
 
-    def lead_only() -> bool:
+    def is_lead(piece: _SectionPiece) -> bool:
         # Headings and blank lines alone would make a batch with no requirement in it.
-        return all(not piece.text.strip() or piece.has_heading for piece in group) and all(
-            line.strip() == "" or _HEADING_LINE.match(line)
-            for piece in group
-            for line in piece.text.splitlines()
+        return not piece.text.strip() or (
+            piece.has_heading
+            and all(
+                not line.strip() or _HEADING_LINE.match(line) for line in _LINES.findall(piece.text)
+            )
         )
 
     def flush() -> None:
@@ -538,21 +576,40 @@ def _build_section_batches(
                     "".join(piece.text for piece in group),
                     any(piece.cut for piece in group),
                     next((piece.heading for piece in group if piece.heading), None),
+                    all(piece.empty for piece in group),
                 )
             )
         group, units, closed, limit = [], 0, False, source_budget
+
+    def flush_before(piece_units: int, max_tokens: int) -> None:
+        """End the batch, but keep the headings at its end for the next piece when they fit."""
+        nonlocal group, units
+        start = len(group)
+        # Go back over the headings at the end; blank lines before them stay with the text.
+        for index in range(len(group) - 1, -1, -1):
+            if not is_lead(group[index]):
+                break
+            piece_units += estimate_text_token_units(group[index].text)
+            if (piece_units + 3) // 4 > max_tokens:
+                break
+            if group[index].has_heading:
+                start = index
+        kept = group[start:]
+        kept_units = sum(estimate_text_token_units(piece.text) for piece in kept)
+        group = group[:start]
+        flush()
+        group, units = kept, kept_units
 
     def pack(piece: _SectionPiece) -> None:
         nonlocal units, closed, limit
         piece_units = estimate_text_token_units(piece.text)
         if piece.alone:
-            if not (group and lead_only() and fits(piece_units, source_hard_limit)):
-                flush()
+            flush_before(piece_units, source_hard_limit)
             closed, limit = True, source_hard_limit
         elif not piece.text.strip() and group and fits(piece_units, limit):
             pass  # Blank lines stay with the batch before them.
         elif closed or (group and not fits(piece_units, source_budget)):
-            flush()
+            flush_before(piece_units, source_budget)
         group.append(piece)
         units += piece_units
 
@@ -562,7 +619,7 @@ def _build_section_batches(
             # The separator ends the batch before it when it fits; else it starts the next file.
             separator_units = estimate_text_token_units("\n\n")
             if group and fits(separator_units, limit):
-                group.append(_SectionPiece("\n\n"))
+                group.append(_SectionPiece("\n\n", empty=True))
                 units += separator_units
             else:
                 separator = "\n\n"
@@ -1145,6 +1202,8 @@ class RuleService:
                 max_tokens=min(batch_tokens or material_token_limit, material_token_limit),
                 hard_max_tokens=material_token_limit,
             )
+            # Do not spend a model request on a batch with nothing to compile.
+            section_batches = [item for item in section_batches if not item.empty]
             batches = [(item.instruction, item.source) for item in section_batches]
             batch_meta = [
                 (item.protected_block_cut, item.first_heading) for item in section_batches
@@ -1300,8 +1359,35 @@ class RuleService:
         }
 
     @staticmethod
+    def _answer_is_cut(response: Any) -> bool:
+        """Return True when the JSON object of an answer does not end.
+
+        The JSON parser closes open brackets itself, so an answer that stopped between two
+        mutations would look complete.
+        """
+        text = getattr(response, "content", response)
+        start = text.find("{") if isinstance(text, str) else -1
+        if start < 0:
+            return False
+        try:
+            json.JSONDecoder().raw_decode(text, start)
+            return False
+        except (ValueError, RecursionError):
+            pass
+        depth = 0
+        for token in re.finditer(r'"(?:[^"\\]|\\.)*("?)|[{}\[\]]', text[start:], re.DOTALL):
+            if token[0][0] == '"':
+                if not token[1]:
+                    return True
+            else:
+                depth += 1 if token[0] in "{[" else -1
+        return depth > 0
+
+    @staticmethod
     def _count_raw_mutations(response: Any) -> int | None:
         """Count the mutations a full-plan answer holds, or None when it has no countable list."""
+        if RuleService._answer_is_cut(response):
+            return None
         parsed = parse_json_from_response(response)
         if isinstance(parsed, dict) and isinstance(parsed.get("mutations"), list):
             return len(parsed["mutations"])
@@ -1314,6 +1400,9 @@ class RuleService:
         parsed = parse_json_from_response(response)
         if parsed is None or parsed == "":
             return {}, [], [PlanProblem(None, "", "no_json", "Rule compiler returned no JSON plan")]
+        if RuleService._answer_is_cut(response):
+            detail = "The answer stops before its JSON object ends"
+            return {}, [], [PlanProblem(None, "", "cut_answer", detail)]
         # An answer without the list is no decision; an empty list is one.
         if not isinstance(parsed, dict) or not isinstance(parsed.get("mutations"), list):
             return (

@@ -400,6 +400,89 @@ def test_section_batches_no_batch_with_only_a_later_source_header():
     assert _sources(batches) == [first + "\n\n", second]
 
 
+@pytest.mark.parametrize("prefix", ["", "# Policy\n", "# Policy\n\n", "# Policy\n## Scope\n"])
+def test_section_batches_header_does_not_cut_a_section_that_fits(prefix):
+    section = prefix + "word " * 190 + "Operators must not delete records."
+    assert estimate_text_tokens(section) <= 256
+    header = "## Source: viking://resources/folder/a.md\n"
+    assert estimate_text_tokens(header + section) > 256
+
+    batches = _build_section_batches("", [header + section], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, section)
+    assert "".join(_sources(batches)) == header + section
+
+
+def test_section_batches_heading_line_does_not_cut_its_paragraph():
+    paragraph = "word " * 196 + "Operators must not delete records."
+    text = "# A long heading for this policy\n" + paragraph
+    assert estimate_text_tokens(paragraph) <= 256 < estimate_text_tokens(text)
+
+    batches = _build_section_batches("", [text], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, paragraph)
+    assert "".join(_sources(batches)) == text
+
+
+@pytest.mark.parametrize("char", ["\f", "\v", "\x1c", "\x85", "\u2028"])
+def test_section_batches_only_markdown_line_ends_end_a_line(char):
+    fence = "~~~\n" + "a" * 630 + char + "~~~\n# false heading\n" + "x" * 600 + "\n~~~\n"
+    chunk = "## Source: viking://resources/a.md\n" + fence + "# After\nend."
+
+    batches = _build_section_batches("", [chunk], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, fence)
+    assert [batch.first_heading for batch in batches] == [None, "# After"]
+    assert _first_headings([chunk], [chunk]) == ["# After"]
+    assert "".join(_sources(batches)) == chunk
+
+
+@pytest.mark.parametrize("end", ["\r\n", "\r"])
+def test_section_batches_other_line_ends(end):
+    table = _table(80).replace("\n", end) + end
+    text = "# Big" + end + end + table + end + "# Next" + end + "Text."
+
+    batches = _build_section_batches("", [text], max_tokens=100, hard_max_tokens=4_000)
+
+    assert [batch.first_heading for batch in batches] == ["# Big", "# Next"]
+    assert _in_one_batch(batches, table)
+    assert "".join(_sources(batches)) == text
+
+
+def test_section_batches_heading_moves_to_the_batch_of_its_table():
+    table = _table(80)
+    first = "## Source: viking://resources/a.md\nfoo"
+    second = "## Source: viking://resources/b.md\n" + table
+    assert _sources(
+        _build_section_batches("", [first, second], max_tokens=256, hard_max_tokens=4_000)
+    ) == [first + "\n\n", second]
+
+    text = "# Small\n\nfoo\n\n# Big\n\n## Part\n\n" + table
+    batches = _build_section_batches("", [text], max_tokens=256, hard_max_tokens=4_000)
+    assert _sources(batches) == ["# Small\n\nfoo\n\n", "# Big\n\n## Part\n\n" + table]
+    assert [batch.first_heading for batch in batches] == ["# Small", "# Big"]
+
+
+def test_section_batches_nearest_heading_moves_when_not_all_fit():
+    second = "## Source: viking://resources/b.md\n" + _table(80)
+    first = "## Source: viking://resources/a.md\nfoo\n\n# A long last heading with no text"
+    hard = estimate_text_tokens(second)
+
+    batches = _build_section_batches("", [first, second], max_tokens=256, hard_max_tokens=hard)
+
+    assert _sources(batches) == [first + "\n\n", second]
+
+
+def test_section_batches_heading_stays_when_it_does_not_fit_with_the_table():
+    table = _table(80)
+    hard = estimate_text_tokens(table)
+    text = "# Small\n\nfoo\n\n# Big\n\n" + table
+
+    batches = _build_section_batches("", [text], max_tokens=256, hard_max_tokens=hard)
+
+    assert _sources(batches) == ["# Small\n\nfoo\n\n# Big\n\n", table]
+
+
 def test_section_batches_adjacent_fences_are_separate_blocks():
     first = "```\n" + "a" * 696 + "\n```\n"
     second = "~~~\n" + "b" * 696 + "\n~~~\n"

@@ -14,6 +14,7 @@ from openviking.server.identity import RequestContext, Role
 from openviking.server.resource_ingest import AddResourceRequest
 from openviking.service.filesystem.service import FSService
 from openviking.service.rule.jev import RuleJevScore
+from openviking.service.rule.plan_check import CompileCorrections
 from openviking.service.rule.service import (
     MAX_SOURCE_CHARS,
     MAX_SOURCE_FILES,
@@ -28,6 +29,7 @@ from openviking.service.rule.service import (
     RuleService,
     StoredRule,
     StoredScenario,
+    _batch_report,
     _build_material_batches,
     _render_markdown,
     _render_rules,
@@ -2687,7 +2689,7 @@ def _quote_reply(*quotes):
     return {"corrections": [{"id": index, "quote": quote} for index, quote in enumerate(quotes, 1)]}
 
 
-async def _build_with_answers(complete, *, source="", instruction="", rules=None):
+async def _build_with_answers(complete, *, source="", instruction="", rules=None, corrections=None):
     return await RuleService()._build_compile_plan(
         instruction=instruction,
         source_text=source,
@@ -2695,6 +2697,7 @@ async def _build_with_answers(complete, *, source="", instruction="", rules=None
         rules=rules or [],
         ctx=_ctx(),
         vlm=SimpleNamespace(get_completion_async=complete),
+        corrections=corrections,
     )
 
 
@@ -2980,6 +2983,51 @@ async def test_an_answer_without_a_mutations_list_is_sent_back():
     repair = complete.await_args_list[1].kwargs["prompt"]
     assert "Expected a JSON object with a mutations list" in repair
     assert [m.evidence_spans for m in plan.mutations] == [["exact"]]
+
+
+_ITEM = json.dumps({"operation": "UNCERTAIN", "evidence_spans": ["exact"]})
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '{"mutations":[',
+        '{"mutations":[' + _ITEM,
+        '{"mutations":[' + _ITEM + ",",
+        '```json\n{"mutations":[' + _ITEM + ",\n",
+        '{"mutations":[' + _ITEM + '],"reason":"NOT COVERED: Section 4 and',
+        '{"mutations":[' + _ITEM + '],"reason":"done"',
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_cut_answer_is_sent_back(answer):
+    corrections = CompileCorrections()
+    complete = _answer_model(answer, {"mutations": [_uncertain("exact")] * 2, "reason": "second"})
+    plan = await _build_with_answers(complete, source="exact", corrections=corrections)
+    assert complete.await_count == 2
+    assert len(plan.mutations) == 2 and plan.reason == "second"
+    first, second = corrections.attempts
+    assert first["raw_mutations"] is None and second["raw_mutations"] == 2
+    assert [problem["kind"] for problem in first["problems"]] == ["cut_answer"]
+    report = _batch_report(
+        1, "exact", plan, corrections, protected_block_cut=False, first_heading=None
+    )
+    assert report["saturated"] is True and report["max_answer_operations"] is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "The plan:\n```json\n" + '{"mutations":[' + _ITEM + "]}\n```\nDone [1].",
+        '{"mutations":[' + _ITEM + ",]}",
+        '{"mutations":[' + _ITEM + '],"reason":"uses } and [ in text"}',
+        '{"mutations":[' + _ITEM + '],"reason":"a \\"quoted\\" word",}',
+    ],
+)
+def test_a_complete_answer_with_small_errors_is_read(answer):
+    _, mutations, problems = RuleService._read_plan_answer(answer)
+    assert len(mutations) == 1 and problems == []
+    assert RuleService._count_raw_mutations(answer) == 1
 
 
 @pytest.mark.asyncio
@@ -3691,3 +3739,39 @@ async def test_compile_answer_without_mutation_list_is_uncountable(monkeypatch):
     assert [attempt["raw_mutations"] for attempt in result["corrections"]["attempts"]] == [None, 1]
     assert result["batches"][0]["max_answer_operations"] is None
     assert result["batches"][0]["saturated"] is True
+
+
+@pytest.mark.parametrize(
+    "body,sent",
+    [
+        # The text fills the batch: the header alone, and the text with its line end.
+        ("a" * 987 + "\n", ["a" * 987 + "\n"]),
+        # A cut text leaves one line end for a third batch.
+        ("a" * (987 + 1_024) + "\n", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_section_batch_with_nothing_to_compile_is_not_sent(monkeypatch, body, sent):
+    header = "## Source: viking://resources/doc.md\n"
+    result, prompts, _ = await _run_section_compile(
+        monkeypatch,
+        [{"mutations": [], "reason": "none"}] * (1 if sent else 2),
+        chunks=[header + body],
+        batch_tokens=256,
+    )
+
+    assert len(prompts) == result["batch_count"] == len(result["batches"]) == (1 if sent else 2)
+    assert [row["batch"] for row in result["batches"]] == list(range(1, len(prompts) + 1))
+    if sent:
+        assert json.dumps(sent[0]) in prompts[0]
+
+
+@pytest.mark.asyncio
+async def test_section_batch_with_only_a_document_heading_is_sent(monkeypatch):
+    heading = "# " + "Operators must not delete records. " * 28 + "\n"
+    chunk = "## Source: viking://resources/doc.md\n" + heading + "a" * 1_024
+    _, prompts, _ = await _run_section_compile(
+        monkeypatch, [{"mutations": []}] * 2, chunks=[chunk], batch_tokens=256
+    )
+
+    assert "Operators must not delete records." in prompts[0].rsplit("parsed_sources:", 1)[1]
