@@ -261,14 +261,14 @@ def test_section_batches_ledger_document():
     assert "".join(_sources(batches)) == chunk
 
 
-def test_section_batches_no_separator_only_batch():
+def test_section_batches_separator_does_not_cut_text_that_fits():
     batches = _build_section_batches(
         "", ["a" * 1200, "b" * 1200], max_tokens=300, hard_max_tokens=300
     )
 
-    assert all(batch.source.strip() for batch in batches)
-    assert all(estimate_text_tokens(batch.source) <= 300 for batch in batches)
-    assert batches[1].source.startswith("\n\nb")
+    # The separator alone is marked empty, so the compiler does not send it.
+    assert [b.source for b in batches if not b.empty] == ["a" * 1200, "b" * 1200]
+    assert [b.source for b in batches if b.empty] == ["\n\n"]
     assert "".join(_sources(batches)) == "a" * 1200 + "\n\n" + "b" * 1200
 
 
@@ -411,6 +411,19 @@ def test_section_batches_header_does_not_cut_a_section_that_fits(prefix):
 
     assert _in_one_batch(batches, section)
     assert "".join(_sources(batches)) == header + section
+
+
+@pytest.mark.parametrize("after", ["~~~\nexample code line\n~~~", _table(3), _table(80), "\n\n\n"])
+@pytest.mark.parametrize("words", [195, 196])
+def test_section_batches_paragraph_that_fits_is_not_cut(after, words):
+    paragraph = "word " * words + "Operators must not delete records.\n"
+    assert estimate_text_tokens(paragraph) <= 256
+    text = "## Source: viking://resources/a.md\n" + paragraph + after
+
+    batches = _build_section_batches("", [text], max_tokens=256, hard_max_tokens=4_000)
+
+    assert _in_one_batch(batches, paragraph.rstrip())
+    assert "".join(_sources(batches)) == text
 
 
 def test_section_batches_heading_line_does_not_cut_its_paragraph():

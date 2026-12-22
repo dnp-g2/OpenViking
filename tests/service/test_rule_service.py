@@ -2,6 +2,7 @@ import asyncio
 import gzip
 import json
 import random
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Literal
@@ -2584,7 +2585,7 @@ def test_one_check_reports_all_problems_of_an_answer():
     bad_quote = {"operation": "UNCERTAIN", "evidence_spans": ["invented one", "invented two"]}
     bad_shape = {"operation": "NEW", "record": {"name": "confirm-edits"}}
     answer = json.dumps({"mutations": [good, bad_quote, bad_shape]})
-    _, mutations, problems = RuleService._read_plan_answer(answer)
+    _, mutations, problems, _ = RuleService._read_plan_answer(answer)
     problems += RuleService._collect_plan_problems(
         mutations, material="Confirm before editing.", existing_rules=[]
     )
@@ -2614,7 +2615,7 @@ def test_one_check_reports_all_problems_of_an_answer():
     ],
 )
 def test_unusable_answers_give_one_clear_problem(answer, kind):
-    _, _, problems = RuleService._read_plan_answer(answer)
+    _, _, problems, _ = RuleService._read_plan_answer(answer)
     assert [(p.index, p.kind) for p in problems] == [(None, kind)]
 
 
@@ -2981,7 +2982,7 @@ async def test_an_answer_without_a_mutations_list_is_sent_back():
     complete = _answer_model({}, {"mutations": [_uncertain("exact")], "reason": "second"})
     plan = await _build_with_answers(complete, source="exact")
     repair = complete.await_args_list[1].kwargs["prompt"]
-    assert "Expected a JSON object with a mutations list" in repair
+    assert "Expected one JSON object with a mutations list" in repair
     assert [m.evidence_spans for m in plan.mutations] == [["exact"]]
 
 
@@ -2997,6 +2998,10 @@ _ITEM = json.dumps({"operation": "UNCERTAIN", "evidence_spans": ["exact"]})
         '```json\n{"mutations":[' + _ITEM + ",\n",
         '{"mutations":[' + _ITEM + '],"reason":"NOT COVERED: Section 4 and',
         '{"mutations":[' + _ITEM + '],"reason":"done"',
+        'Example {}\n```json\n{"mutations":[' + _ITEM + ",",
+        'Example {"mutations":[]}\n```json\n{"mutations":[' + _ITEM + ",",
+        '{"reason":"uses { in text","mutations":[' + _ITEM + ",",
+        '{"mutations":[' + "9" * 5000,
     ],
 )
 @pytest.mark.asyncio
@@ -3020,14 +3025,42 @@ async def test_a_cut_answer_is_sent_back(answer):
     [
         "The plan:\n```json\n" + '{"mutations":[' + _ITEM + "]}\n```\nDone [1].",
         '{"mutations":[' + _ITEM + ",]}",
+        'Use { to begin.\n```json\n{"mutations":[' + _ITEM + "]}\n```",
+        'Example {}\n```json\n{"mutations":[' + _ITEM + "]}\n```",
+        "{'mutations': [" + _ITEM + "]}",
         '{"mutations":[' + _ITEM + '],"reason":"uses } and [ in text"}',
         '{"mutations":[' + _ITEM + '],"reason":"a \\"quoted\\" word",}',
     ],
 )
 def test_a_complete_answer_with_small_errors_is_read(answer):
-    _, mutations, problems = RuleService._read_plan_answer(answer)
+    _, mutations, problems, count = RuleService._read_plan_answer(answer)
     assert len(mutations) == 1 and problems == []
-    assert RuleService._count_raw_mutations(answer) == 1
+    assert count == 1
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ['{"mutations":[]} {"mutations":[' + _ITEM + "]}", '[{"mutations":[]},{"mutations":[]}]'],
+)
+def test_an_answer_with_two_plans_is_sent_back(answer):
+    _, mutations, problems, count = RuleService._read_plan_answer(answer)
+    assert mutations == [] and count is None
+    assert [problem.kind for problem in problems] == ["invalid_shape"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "```json\n" + " " * 200_000 + '{"mutations":[]}',
+        "{" * 200_000 + '{"mutations":[' + _ITEM,
+        '{"mutations":[' + _ITEM + ',{"reason":"' + "\\" * 200_001,
+    ],
+    ids=["open-fence", "open-braces", "backslashes"],
+)
+def test_reading_a_long_answer_is_fast(answer):
+    started = time.monotonic()
+    RuleService._read_plan_answer(answer)
+    assert time.monotonic() - started < 5
 
 
 @pytest.mark.asyncio
@@ -3746,6 +3779,8 @@ async def test_compile_answer_without_mutation_list_is_uncountable(monkeypatch):
     [
         # The text fills the batch: the header alone, and the text with its line end.
         ("a" * 987 + "\n", ["a" * 987 + "\n"]),
+        # Many blank lines after the header fill the first batch.
+        ("\n" * 500 + "a" * 1_024, ["a" * 1_024]),
         # A cut text leaves one line end for a third batch.
         ("a" * (987 + 1_024) + "\n", None),
     ],
