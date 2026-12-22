@@ -2603,6 +2603,8 @@ def test_one_check_reports_all_problems_of_an_answer():
         ("no json here", "no_json"),
         ("[]", "invalid_shape"),
         ('{"mutations": 5}', "invalid_shape"),
+        ("{}", "invalid_shape"),
+        ('{"reason": "Nothing to do."}', "invalid_shape"),
         (
             json.dumps({"mutations": [{"operation": "UNCERTAIN", "evidence_spans": ["a"]}] * 65}),
             "too_many_mutations",
@@ -2969,6 +2971,23 @@ async def test_other_problems_use_the_full_correction():
     await _build_with_answers(complete, source="exact")
     repair = complete.await_args_list[1].kwargs["prompt"]
     assert "failed deterministic validation" in repair and "probable_source_text" not in repair
+
+
+@pytest.mark.asyncio
+async def test_an_answer_without_a_mutations_list_is_sent_back():
+    complete = _answer_model({}, {"mutations": [_uncertain("exact")], "reason": "second"})
+    plan = await _build_with_answers(complete, source="exact")
+    repair = complete.await_args_list[1].kwargs["prompt"]
+    assert "Expected a JSON object with a mutations list" in repair
+    assert [m.evidence_spans for m in plan.mutations] == [["exact"]]
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_empty_mutations_list_is_accepted():
+    complete = _answer_model({"mutations": [], "reason": "No requirement."})
+    plan = await _build_with_answers(complete, source="exact")
+    assert complete.await_count == 1
+    assert plan.mutations == [] and plan.reason == "No requirement."
 
 
 @pytest.mark.asyncio

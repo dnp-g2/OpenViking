@@ -294,6 +294,8 @@ class _SectionPiece:
     alone: bool = False
     cut: bool = False
     heading: str | None = None
+    # A heading line starts in this piece; the generated source header counts here.
+    has_heading: bool = False
 
 
 def _tag_lines(text: str) -> list[_Line]:
@@ -425,11 +427,12 @@ def _lines_tokens(lines: list[_Line]) -> int:
 def _pieces(lines: list[_Line], max_tokens: int, *, alone: bool, cut: bool) -> list[_SectionPiece]:
     """Make pieces of ``lines``; text over ``max_tokens`` is cut with ``_take_text_prefix``."""
     text = "".join(line.text for line in lines)
-    headings: list[tuple[int, str]] = []
+    headings: list[tuple[int, str | None]] = []
     offset = 0
     for line in lines:
-        if line.document_heading:
-            headings.append((offset, line.text.rstrip("\r\n")[:200]))
+        if line.kind == "heading":
+            title = line.text.rstrip("\r\n")[:200] if line.document_heading else None
+            headings.append((offset, title))
         offset += len(line.text)
     pieces: list[_SectionPiece] = []
     start = 0
@@ -439,8 +442,11 @@ def _pieces(lines: list[_Line], max_tokens: int, *, alone: bool, cut: bool) -> l
         if not chunk:
             raise InvalidArgumentError("rule compiler input budget is too small")
         end = start + len(chunk)
-        heading = next((title for position, title in headings if start <= position < end), None)
-        pieces.append(_SectionPiece(chunk, alone=alone, cut=cut, heading=heading))
+        titles = [title for position, title in headings if start <= position < end]
+        heading = next((title for title in titles if title), None)
+        pieces.append(
+            _SectionPiece(chunk, alone=alone, cut=cut, heading=heading, has_heading=bool(titles))
+        )
         start = end
     return pieces
 
@@ -517,7 +523,7 @@ def _build_section_batches(
 
     def lead_only() -> bool:
         # Headings and blank lines alone would make a batch with no requirement in it.
-        return all(not piece.text.strip() or piece.heading for piece in group) and all(
+        return all(not piece.text.strip() or piece.has_heading for piece in group) and all(
             line.strip() == "" or _HEADING_LINE.match(line)
             for piece in group
             for line in piece.text.splitlines()
@@ -1308,7 +1314,8 @@ class RuleService:
         parsed = parse_json_from_response(response)
         if parsed is None or parsed == "":
             return {}, [], [PlanProblem(None, "", "no_json", "Rule compiler returned no JSON plan")]
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("mutations", []), list):
+        # An answer without the list is no decision; an empty list is one.
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("mutations"), list):
             return (
                 {},
                 [],
@@ -1319,7 +1326,7 @@ class RuleService:
                 ],
             )
 
-        raw_mutations = parsed.get("mutations", [])
+        raw_mutations = parsed["mutations"]
         problems = []
         if len(raw_mutations) > MAX_COMPILE_MUTATIONS:
             problems.append(

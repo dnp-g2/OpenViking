@@ -376,6 +376,30 @@ def test_section_batches_no_heading_or_blank_only_batch_around_protected_block()
     assert "".join(_sources(batches)) == text
 
 
+@pytest.mark.parametrize("gap", ["", "\n"])
+@pytest.mark.parametrize(
+    "block", [_table(80) + "\n", "```\n" + "code line\n" * 200 + "```\n"], ids=["table", "fence"]
+)
+def test_section_batches_source_header_stays_with_a_large_first_block(block, gap):
+    header = "## Source: viking://resources/a.md\n"
+    chunk = header + gap + block + "\n# Next\n\nText."
+
+    batches = _build_section_batches("", [chunk], max_tokens=100, hard_max_tokens=4_000)
+
+    assert batches[0].source.startswith(header + gap + block)
+    assert batches[0].first_heading is None
+    assert "".join(_sources(batches)) == chunk
+
+
+def test_section_batches_no_batch_with_only_a_later_source_header():
+    first = "## Source: viking://resources/a.md\n" + "a" * 1_150
+    second = "## Source: viking://resources/b.md\n" + _table(80)
+
+    batches = _build_section_batches("", [first, second], max_tokens=300, hard_max_tokens=4_000)
+
+    assert _sources(batches) == [first + "\n\n", second]
+
+
 def test_section_batches_adjacent_fences_are_separate_blocks():
     first = "```\n" + "a" * 696 + "\n```\n"
     second = "~~~\n" + "b" * 696 + "\n~~~\n"
