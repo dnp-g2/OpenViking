@@ -426,6 +426,43 @@ def test_section_batches_paragraph_that_fits_is_not_cut(after, words):
     assert "".join(_sources(batches)) == text
 
 
+@pytest.mark.parametrize("end", ["", "\n", "\r\n", "\n\n\n"])
+def test_section_batches_line_end_does_not_cut_a_paragraph_that_fits(end):
+    paragraph = "word " * 195 + "Operators must never delete any archived records."
+    assert estimate_text_tokens(paragraph) == 256
+    text = "## Source: viking://resources/doc.md\n" + paragraph + end
+
+    batches = _build_section_batches("", [text], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, paragraph)
+    assert "".join(_sources(batches)) == text
+
+
+@pytest.mark.parametrize(
+    "lead", ["## Source: viking://resources/doc.md\n", "# A long heading here\n"]
+)
+def test_section_batches_text_and_its_code_stay_together_when_they_fit(lead):
+    block = "word " * 178 + "Operators must retain this code:\n~~~\n" + "r" * 80 + "\n~~~\n\n"
+    assert estimate_text_tokens(block) <= 256 < estimate_text_tokens(lead + block)
+    text = lead + block + "Next paragraph. " * 10
+
+    batches = _build_section_batches("", [text], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, block)
+    assert "".join(_sources(batches)) == text
+
+
+def test_section_batches_line_end_does_not_cut_a_table_at_the_hard_limit():
+    table = _table(80)
+    table += "x" * (-len(table) % 4)
+    hard = estimate_text_tokens(table)
+
+    batches = _build_section_batches("", [table + "\n"], max_tokens=256, hard_max_tokens=hard)
+
+    assert _in_one_batch(batches, table)
+    assert not any(batch.protected_block_cut for batch in batches)
+
+
 def test_section_batches_heading_line_does_not_cut_its_paragraph():
     paragraph = "word " * 196 + "Operators must not delete records."
     text = "# A long heading for this policy\n" + paragraph

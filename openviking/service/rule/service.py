@@ -10,13 +10,12 @@ import re
 import time
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
-import json_repair
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -266,10 +265,6 @@ _HEADING_LINE = re.compile(r"#{1,6}[ \t]")
 _FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})")
 # str.splitlines() also splits at form feeds and other characters that Markdown keeps in a line.
 _LINES = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
-_JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*("?)|[{}\[\]]', re.DOTALL)
-_PLAN_KEY = re.compile(r"\bmutations[\"']?\s*:")
-_COLON = re.compile(r"\s*:")
-_MAX_OPEN_BRACES = 20
 _SOURCE_HEADER_PREFIX = "## Source: "
 _HEADINGS_AND_BLANKS = frozenset({"heading", "blank"})
 
@@ -485,51 +480,58 @@ def _source_header_end(lines: list[_Line]) -> int:
     return 0
 
 
-def _text_pieces(lines: list[_Line], max_tokens: int) -> list[_SectionPiece]:
-    """Make pieces of text over ``max_tokens``; cut inside it only when the text alone is too big."""
+def _fitting_parts(
+    lines: list[_Line], max_tokens: int, *, cut_headings: bool
+) -> list[list[_Line]] | None:
+    """Cut headings or a source header before ``lines``, or blank lines and the line end after
+    them, so that the rest fits ``max_tokens``. Return None when the rest is still too big."""
+    if _lines_tokens(lines) <= max_tokens:
+        return [lines]
+    header = _source_header_end(lines)
     lead = 0
     while lead < len(lines) and lines[lead].kind in _HEADINGS_AND_BLANKS:
         lead += 1
     last = len(lines)
     while last > lead and lines[last - 1].kind == "blank":
         last -= 1
-    for start in (0, _source_header_end(lines), lead):
-        for end in (len(lines), last):
-            if start < end and _lines_tokens(lines[start:end]) <= max_tokens:
-                return [
-                    piece
-                    for part in (lines[:start], lines[start:end], lines[end:])
-                    for piece in _pieces(part, max_tokens, alone=False, cut=False)
-                ]
-    return _pieces(lines, max_tokens, alone=False, cut=False)
+    if last == lead:
+        return None
+    body = lines[last - 1].text.rstrip("\r\n")
+    line_end = _Line(lines[last - 1].text[len(body) :], "blank")
+    bare = [*lines[: last - 1], replace(lines[last - 1], text=body)]
+    ends = [(lines, []), (lines[:last], lines[last:]), (bare, [line_end, *lines[last:]])]
+    for start in (0, header, lead) if cut_headings else (0, header):
+        for kept, tail in ends:
+            if start < last and _lines_tokens(kept[start:]) <= max_tokens:
+                return [part for part in (lines[:start], kept[start:], tail) if part]
+    return None
 
 
 def _section_pieces(
     lines: list[_Line], source_budget: int, source_hard_limit: int
 ) -> list[_SectionPiece]:
     pieces: list[_SectionPiece] = []
+
+    def add(parts: list[list[_Line]]) -> None:
+        for part in parts:
+            pieces.extend(_pieces(part, source_budget, alone=False, cut=False))
+
     for section in _group_lines(lines, _is_heading_cut):
-        if _lines_tokens(section) <= source_budget:
-            pieces.extend(_pieces(section, source_budget, alone=False, cut=False))
-            continue
-        header = _source_header_end(section)
-        if 0 < header < len(section) and _lines_tokens(section[header:]) <= source_budget:
-            # The generated header must not cut a section that fits without it.
-            pieces.extend(_pieces(section[:header], source_budget, alone=False, cut=False))
-            pieces.extend(_pieces(section[header:], source_budget, alone=False, cut=False))
+        if parts := _fitting_parts(section, source_budget, cut_headings=False):
+            add(parts)
             continue
         for block in _group_lines(section, _is_block_cut):
-            if _lines_tokens(block) <= source_budget:
-                pieces.extend(_pieces(block, source_budget, alone=False, cut=False))
+            if parts := _fitting_parts(block, source_budget, cut_headings=True):
+                add(parts)
                 continue
             for span, protected in _protected_spans(block):
-                tokens = _lines_tokens(span)
-                if tokens <= source_budget:
-                    pieces.extend(_pieces(span, source_budget, alone=False, cut=False))
+                if parts := _fitting_parts(span, source_budget, cut_headings=not protected):
+                    add(parts)
                 elif not protected:
-                    pieces.extend(_text_pieces(span, source_budget))
-                elif tokens <= source_hard_limit:
-                    pieces.extend(_pieces(span, source_hard_limit, alone=True, cut=False))
+                    add([span])
+                elif parts := _fitting_parts(span, source_hard_limit, cut_headings=False):
+                    pieces.extend(_pieces(parts[0], source_hard_limit, alone=True, cut=False))
+                    add(parts[1:])
                 else:
                     pieces.extend(_pieces(span, source_hard_limit, alone=True, cut=True))
     return pieces
@@ -1172,8 +1174,16 @@ class RuleService:
         batch_tokens = _positive_int(getattr(self._rules_config, "compiler_batch_tokens", None))
         # Instruction-only requests keep the token splitter, which can split the instruction.
         use_sections = batch_tokens is not None and bool(request.sources)
-        source_chunks, source_uris = await self._collect_source_chunks(request, ctx, source_limits)
-        source_text = "\n\n".join(source_chunks)
+        if use_sections:
+            source_chunks, source_uris = await self._collect_source_chunks(
+                request, ctx, source_limits
+            )
+            source_text = "\n\n".join(source_chunks)
+        else:
+            source_text, source_uris = await self._collect_sources(request, ctx, source_limits)
+            source_chunks = source_limits.chunks
+            if "\n\n".join(source_chunks) != source_text:
+                source_chunks = [source_text]
         if fail_on_limit:
             # Collection may already have ingested new resources.
             if source_limits.limited:
@@ -1214,6 +1224,8 @@ class RuleService:
             )
             # Do not spend a model request on a batch with nothing to compile.
             section_batches = [item for item in section_batches if not item.empty]
+            if not section_batches and request.instruction:
+                section_batches = [SectionBatch(request.instruction, "")]
             batches = [(item.instruction, item.source) for item in section_batches]
             batch_meta = [
                 (item.protected_block_cut, item.first_heading) for item in section_batches
@@ -1369,77 +1381,50 @@ class RuleService:
         }
 
     @staticmethod
-    def _scan_json_object(text: str, start: int) -> tuple[int | None, int]:
-        """Return where the object at ``start`` ends, or None, and its count of mutations keys."""
-        depth = plan_keys = 0
-        for token in _JSON_TOKEN.finditer(text, start):
-            if token[0][0] == '"':
-                if not token[1]:
-                    return None, plan_keys
-                if depth == 1 and token[0] == '"mutations"' and _COLON.match(text, token.end()):
-                    plan_keys += 1
-                continue
-            depth += 1 if token[0] in "{[" else -1
-            if depth == 0:
-                return token.end(), plan_keys
-        return None, plan_keys
+    def _decode_json_answer(response: Any) -> Any:
+        """Decode an answer that is one JSON value, alone or in its only code block.
 
-    @staticmethod
-    def _find_plan(text: str) -> tuple[dict[str, Any] | None, str | None]:
-        """Return the one plan object in an answer, or the kind of problem.
-
-        A JSON repair closes open brackets itself, so an answer that stopped between two
-        mutations would look complete. Repair only an object that ends.
+        There is no repair: a repaired answer can lose items or text without a sign of it.
         """
-        plans: list[dict[str, Any]] = []
-        decoder = json.JSONDecoder()
-        open_braces = 0
-        position = 0
-        while (start := text.find("{", position)) >= 0:
-            if not _PLAN_KEY.search(text, start):
-                break
-            value: Any = None
-            try:
-                value, position = decoder.raw_decode(text, start)
-            except (ValueError, RecursionError):
-                end, _ = RuleService._scan_json_object(text, start)
-                if end is None:
-                    # Either the plan stops here, or this is a brace in the text around it.
-                    following = text.find("{", start + 1)
-                    stop = following if following >= 0 else len(text)
-                    open_braces += 1
-                    if _PLAN_KEY.search(text, start, stop) or open_braces > _MAX_OPEN_BRACES:
-                        return None, "cut_answer"
-                    position = start + 1
-                    continue
-                position = end
-                if _PLAN_KEY.search(text, start, end):
-                    try:
-                        value = json_repair.loads(text[start:end])
-                    except (ValueError, RecursionError):
-                        return None, "no_json"
-            if isinstance(value, dict) and "mutations" in value:
-                # A parser keeps only the last of two lists with the same name.
-                if RuleService._scan_json_object(text, start)[1] > 1:
-                    return None, "invalid_shape"
-                plans.append(value)
-        if len(plans) == 1:
-            return plans[0], None
-        return None, "invalid_shape" if plans or re.search(r"[{\[]", text) else "no_json"
+
+        def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("duplicate JSON key")
+            return result
+
+        def reject_constant(value: str) -> None:
+            raise ValueError(f"not a JSON constant: {value}")
+
+        content = getattr(response, "content", response)
+        if not isinstance(content, str):
+            raise ValueError("missing answer text")
+        decoder = json.JSONDecoder(object_pairs_hook=unique_keys, parse_constant=reject_constant)
+        try:
+            return decoder.decode(content)
+        except ValueError:
+            fences = list(re.finditer(r"^[ \t]*```[^\r\n]*", content, re.MULTILINE))
+            if (
+                len(fences) != 2
+                or fences[0][0].strip() not in {"```", "```json"}
+                or fences[-1][0].strip() != "```"
+            ):
+                raise
+            return decoder.decode(content[fences[0].end() : fences[-1].start()])
 
     @staticmethod
     def _read_plan_answer(
         response: Any,
     ) -> tuple[dict[str, Any], list[tuple[int, RuleMutation]], list[PlanProblem], int | None]:
         """Return the header, the mutations, the problems and the count of listed mutations."""
-        text = getattr(response, "content", response)
-        parsed, kind = RuleService._find_plan(text if isinstance(text, str) else "")
-        if kind == "no_json":
-            problem = PlanProblem(None, "", kind, "Rule compiler returned no JSON plan")
-            return {}, [], [problem], None
-        if kind == "cut_answer":
-            problem = PlanProblem(None, "", kind, "The answer stops before its JSON object ends")
-            return {}, [], [problem], None
+        try:
+            parsed = RuleService._decode_json_answer(response)
+        except (ValueError, RecursionError):
+            detail = (
+                "Expected one complete, valid JSON object with unique keys, "
+                "alone or in one code block"
+            )
+            return {}, [], [PlanProblem(None, "", "no_json", detail)], None
         # An answer without the list is no decision; an empty list is one.
         if not isinstance(parsed, dict) or not isinstance(parsed.get("mutations"), list):
             return (
@@ -2088,6 +2073,7 @@ class RuleService:
             chunks.extend(source.chunks or [""])
             # Charge directory separators after cutting that directory's text.
             remaining = max(0, remaining - len(text))
+        source_limits.chunks = chunks
         return chunks, source_uris
 
     async def _read_source(self, uri: str, ctx: RequestContext, source: SourceText) -> None:
@@ -2761,32 +2747,8 @@ failed_quotations:
         material: str,
         input_texts: Sequence[str] | None = None,
     ) -> tuple[list[tuple[int, RuleMutation]], list[dict[str, Any]], list[PlanProblem]]:
-        def unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-            result = dict(pairs)
-            if len(result) != len(pairs):
-                raise ValueError("duplicate JSON key")
-            return result
-
-        def reject_constant(value: str) -> None:
-            raise ValueError(f"not a JSON constant: {value}")
-
-        content = getattr(response, "content", response)
-        decoder = json.JSONDecoder(object_pairs_hook=unique_keys, parse_constant=reject_constant)
         try:
-            # Unlike a full plan, repaired JSON could turn a malformed patch into a valid edit.
-            if not isinstance(content, str):
-                raise ValueError("missing answer text")
-            try:
-                parsed = decoder.decode(content)
-            except ValueError:
-                fences = list(re.finditer(r"^[ \t]*```[^\r\n]*", content, re.MULTILINE))
-                if (
-                    len(fences) != 2
-                    or fences[0][0].strip() not in {"```", "```json"}
-                    or fences[-1][0].strip() != "```"
-                ):
-                    raise
-                parsed = decoder.decode(content[fences[0].end() : fences[-1].start()])
+            parsed = RuleService._decode_json_answer(response)
         except (ValueError, RecursionError):
             return (
                 list(mutations),

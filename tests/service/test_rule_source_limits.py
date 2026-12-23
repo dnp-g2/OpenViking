@@ -198,7 +198,9 @@ async def test_collect_sources_wraps_source_chunks():
     )
 
     chunks, chunk_uris = await service._collect_source_chunks(request, ctx, SourceLimits())
-    text, uris = await service._collect_sources(request, ctx, SourceLimits())
+    limits = SourceLimits()
+    text, uris = await service._collect_sources(request, ctx, limits)
+    assert limits.chunks == chunks and "chunks" not in limits.to_dict()
 
     assert chunks == [
         "## Source: viking://resources/guide/a.md\n# A\nFirst file.",

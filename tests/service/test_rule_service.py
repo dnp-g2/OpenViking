@@ -1336,7 +1336,7 @@ async def test_compile_uses_search_pipeline_to_select_existing_rules(monkeypatch
         lambda: _Tracker(),
     )
     monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
-    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=([], [])))
+    monkeypatch.setattr(service, "_collect_sources", AsyncMock(return_value=("", [])))
     monkeypatch.setattr(service, "_recall_scenarios", recall_scenarios)
     monkeypatch.setattr(
         service,
@@ -2154,7 +2154,7 @@ async def test_compile_repeats_source_scope_instruction_in_every_model_batch(mon
         lambda: _Tracker(),
     )
     monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
-    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=([source], [])))
+    monkeypatch.setattr(service, "_collect_sources", AsyncMock(return_value=(source, [])))
     monkeypatch.setattr(
         service,
         "_find_relevant_rules",
@@ -2197,8 +2197,8 @@ async def test_compile_batches_sequentially_and_writes_once(monkeypatch):
     instruction = "A policy paragraph requiring confirmation.\n\n" * 400
     monkeypatch.setattr(
         service,
-        "_collect_source_chunks",
-        AsyncMock(return_value=([], [])),
+        "_collect_sources",
+        AsyncMock(return_value=("", [])),
     )
     monkeypatch.setattr(service, "_recall_scenarios", AsyncMock(return_value=[]))
     monkeypatch.setattr(service, "_load_rules_for_scenarios", AsyncMock(return_value=[]))
@@ -2310,7 +2310,7 @@ async def test_compile_does_not_carry_archived_rules_into_later_batches(monkeypa
         lambda: _Tracker(),
     )
     monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
-    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=([], [])))
+    monkeypatch.setattr(service, "_collect_sources", AsyncMock(return_value=("", [])))
     monkeypatch.setattr(service, "_compiler_prompt_token_limit", lambda _: 8_000)
     monkeypatch.setattr(
         "openviking.service.rule.service._build_material_batches",
@@ -2387,8 +2387,8 @@ async def test_compile_does_not_write_when_a_later_batch_fails(monkeypatch):
     monkeypatch.setattr(service, "_ensure_rule_directories", AsyncMock())
     monkeypatch.setattr(
         service,
-        "_collect_source_chunks",
-        AsyncMock(return_value=([], [])),
+        "_collect_sources",
+        AsyncMock(return_value=("", [])),
     )
     monkeypatch.setattr(service, "_recall_scenarios", AsyncMock(return_value=[]))
     monkeypatch.setattr(service, "_load_rules_for_scenarios", AsyncMock(return_value=[]))
@@ -2989,23 +2989,39 @@ async def test_an_answer_without_a_mutations_list_is_sent_back():
 _ITEM = json.dumps({"operation": "UNCERTAIN", "evidence_spans": ["exact"]})
 
 
+_PLAN = '{"mutations":[' + _ITEM + "]}"
+
+
 @pytest.mark.parametrize(
     "answer",
     [
+        # The answer stops too early.
         '{"mutations":[',
         '{"mutations":[' + _ITEM,
         '{"mutations":[' + _ITEM + ",",
-        '```json\n{"mutations":[' + _ITEM + ",\n",
+        "```json\n" + _PLAN,
+        '```json\n{"mutations":[' + _ITEM + ",\n```",
         '{"mutations":[' + _ITEM + '],"reason":"NOT COVERED: Section 4 and',
         '{"mutations":[' + _ITEM + '],"reason":"done"',
         'Example {}\n```json\n{"mutations":[' + _ITEM + ",",
-        'Example {"mutations":[]}\n```json\n{"mutations":[' + _ITEM + ",",
-        '{"reason":"uses { in text","mutations":[' + _ITEM + ",",
+        'Example {"mutations":[]}\nActual: {"reason":"map {id}","mutations":[' + _ITEM + ",",
         '{"mutations":[' + "9" * 5000,
+        # The answer is not valid JSON, so a repair could lose items or text.
+        '{"mutations":[' + _ITEM + ",]}",
+        '{"mutations":[...]}',
+        '{"mutations":[' + _ITEM + ", ...]}",
+        "{'mutations': [" + _ITEM + "], 'mutations': []}",
+        "{'mutations': [], 'reason':'Use } to close. NOT COVERED: A'}",
+        "{'mutations': [], 'reason':'Use } to close",
+        # The answer has more than one plan.
+        '{"mutations":[]} ' + _PLAN,
+        '{"mutations":[' + ",".join([_ITEM] * 65) + '],"mutations":[]}',
+        '{"mutations":[' + _ITEM + '],"mutat\\u0069ons":[]}',
+        '```json\n{"mutations":[]}\n```\n```json\n' + _PLAN + "\n```",
     ],
 )
 @pytest.mark.asyncio
-async def test_a_cut_answer_is_sent_back(answer):
+async def test_an_answer_that_is_not_one_complete_json_object_is_sent_back(answer):
     corrections = CompileCorrections()
     complete = _answer_model(answer, {"mutations": [_uncertain("exact")] * 2, "reason": "second"})
     plan = await _build_with_answers(complete, source="exact", corrections=corrections)
@@ -3013,7 +3029,7 @@ async def test_a_cut_answer_is_sent_back(answer):
     assert len(plan.mutations) == 2 and plan.reason == "second"
     first, second = corrections.attempts
     assert first["raw_mutations"] is None and second["raw_mutations"] == 2
-    assert [problem["kind"] for problem in first["problems"]] == ["cut_answer"]
+    assert [problem["kind"] for problem in first["problems"]] == ["no_json"]
     report = _batch_report(
         1, "exact", plan, corrections, protected_block_cut=False, first_heading=None
     )
@@ -3023,39 +3039,24 @@ async def test_a_cut_answer_is_sent_back(answer):
 @pytest.mark.parametrize(
     "answer",
     [
-        "The plan:\n```json\n" + '{"mutations":[' + _ITEM + "]}\n```\nDone [1].",
-        '{"mutations":[' + _ITEM + ",]}",
-        'Use { to begin.\n```json\n{"mutations":[' + _ITEM + "]}\n```",
-        'Example {}\n```json\n{"mutations":[' + _ITEM + "]}\n```",
-        "{'mutations': [" + _ITEM + "]}",
-        '{"mutations":[' + _ITEM + '],"reason":"uses } and [ in text"}',
-        '{"mutations":[' + _ITEM + '],"reason":"a \\"quoted\\" word",}',
+        _PLAN,
+        "\n " + _PLAN + "\n",
+        "```json\n" + _PLAN + "\n```",
+        "```\n" + _PLAN + "\n```",
+        "The plan:\n```json\n" + _PLAN + "\n```\nDone [1].",
+        "The source uses { for opening. Here are the mutations:\n```json\n" + _PLAN + "\n```",
+        '{"mutations":[' + _ITEM + '],"reason":"uses } and [ and \\"mutations\\": [] in text"}',
     ],
 )
-def test_a_complete_answer_with_small_errors_is_read(answer):
-    _, mutations, problems, count = RuleService._read_plan_answer(answer)
-    assert len(mutations) == 1 and problems == []
-    assert count == 1
-
-
-def test_the_word_mutations_in_text_or_items_is_no_second_list():
-    item = json.dumps({"operation": "UNCERTAIN", "evidence_spans": ['a "mutations": [] b']})
-    answer = '{"mutations":[' + item + '],"reason":"the \\"mutations\\": [] list"}'
+def test_one_complete_json_object_is_read(answer):
     _, mutations, problems, count = RuleService._read_plan_answer(answer)
     assert len(mutations) == count == 1 and problems == []
 
 
 @pytest.mark.parametrize(
-    "answer",
-    [
-        '{"mutations":[]} {"mutations":[' + _ITEM + "]}",
-        '[{"mutations":[]},{"mutations":[]}]',
-        '{"mutations":[' + ",".join([_ITEM] * 65) + '],"mutations":[]}',
-        '{"mutations":[' + _ITEM + '],"reason":"r","mutations" : [' + _ITEM + ",]}",
-    ],
-    ids=["two-objects", "array", "two-lists", "two-lists-repaired"],
+    "answer", ['[{"mutations":[]},{"mutations":[]}]', '[{"mutations":[]},' + _ITEM + "]"]
 )
-def test_an_answer_with_two_plans_is_sent_back(answer):
+def test_a_list_of_plans_is_sent_back(answer):
     _, mutations, problems, count = RuleService._read_plan_answer(answer)
     assert mutations == [] and count is None
     assert [problem.kind for problem in problems] == ["invalid_shape"]
@@ -3065,10 +3066,12 @@ def test_an_answer_with_two_plans_is_sent_back(answer):
     "answer",
     [
         "```json\n" + " " * 200_000 + '{"mutations":[]}',
-        "{" * 200_000 + '{"mutations":[' + _ITEM,
+        "{" * 200_000 + _PLAN,
+        "{}" * 200_000 + _PLAN,
+        "```\n" * 50_000 + _PLAN,
         '{"mutations":[' + _ITEM + ',{"reason":"' + "\\" * 200_001,
     ],
-    ids=["open-fence", "open-braces", "backslashes"],
+    ids=["open-fence", "open-braces", "closed-objects", "fences", "backslashes"],
 )
 def test_reading_a_long_answer_is_fast(answer):
     started = time.monotonic()
@@ -3583,7 +3586,7 @@ async def test_compile_setting_zero_keeps_token_batches(monkeypatch):
 @pytest.mark.asyncio
 async def test_compile_instruction_only_uses_token_batches(monkeypatch):
     service, _ = _section_service(monkeypatch, batch_tokens=8_000)
-    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=([], [])))
+    monkeypatch.setattr(service, "_collect_sources", AsyncMock(return_value=("", [])))
     monkeypatch.setattr(
         "openviking.service.rule.service._build_section_batches",
         Mock(side_effect=AssertionError("section splitter used")),
@@ -3791,7 +3794,7 @@ async def test_compile_answer_without_mutation_list_is_uncountable(monkeypatch):
     "body,sent",
     [
         # The text fills the batch: the header alone, and the text with its line end.
-        ("a" * 987 + "\n", ["a" * 987 + "\n"]),
+        ("a" * 1_020 + "\n", ["a" * 1_020 + "\n"]),
         # Many blank lines after the header fill the first batch.
         ("\n" * 500 + "a" * 1_024, ["a" * 1_024]),
         # A cut text leaves one line end for a third batch.
@@ -3838,3 +3841,47 @@ async def test_section_batch_with_a_cut_source_header_is_not_sent(monkeypatch, k
 
     assert [row["first_heading"] for row in result["batches"]] == ["# Title"]
     assert len(prompts) == 1
+
+
+@pytest.mark.asyncio
+async def test_section_compile_without_source_text_still_compiles_the_instruction(monkeypatch):
+    service, _ = _section_service(monkeypatch, batch_tokens=6_000)
+    chunk = "## Source: viking://resources/doc.md\n" + "\n" * 100_000
+    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(return_value=([chunk], [])))
+    build_plan = AsyncMock(return_value=RuleCompilePlan(mutations=[]))
+    monkeypatch.setattr(service, "_build_compile_plan", build_plan)
+
+    result = await service._compile(
+        RuleCompileRequest(
+            instruction="Always confirm deletions.",
+            sources=[{"resource_uri": "viking://resources/doc.md"}],
+        ),
+        ctx=_ctx(),
+        task_id="rul_blank_source",
+    )
+
+    assert result["batch_count"] == build_plan.await_count == 1
+    assert build_plan.await_args.kwargs["instruction"] == "Always confirm deletions."
+
+
+@pytest.mark.parametrize("batch_tokens", [0, None])
+@pytest.mark.asyncio
+async def test_compile_without_sections_uses_collect_sources(monkeypatch, batch_tokens):
+    service, _ = _section_service(monkeypatch, batch_tokens=0)
+    if batch_tokens is None:
+        service._rules_config = None
+    monkeypatch.setattr(
+        service, "_collect_sources", AsyncMock(return_value=("# Title\n\nUse only this.", []))
+    )
+    monkeypatch.setattr(service, "_collect_source_chunks", AsyncMock(side_effect=AssertionError))
+    build_plan = AsyncMock(return_value=RuleCompilePlan(mutations=[]))
+    monkeypatch.setattr(service, "_build_compile_plan", build_plan)
+
+    result = await service._compile(
+        RuleCompileRequest(sources=[{"resource_uri": "viking://resources/doc.md"}]),
+        ctx=_ctx(),
+        task_id="rul_no_sections",
+    )
+
+    assert build_plan.await_args.kwargs["source_text"] == "# Title\n\nUse only this."
+    assert result["batches"][0]["first_heading"] == "# Title"

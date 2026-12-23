@@ -27,6 +27,8 @@ class SourceLimits:
     # Binary files are reported, but they are expected in parsed folders and do
     # not make the report limited.
     binary: list[str] = field(default_factory=list)
+    # The collected text, one entry per file, to find the headings of a batch. Not reported.
+    chunks: list[str] = field(default_factory=list, repr=False, compare=False)
 
     @property
     def limited(self) -> bool:
