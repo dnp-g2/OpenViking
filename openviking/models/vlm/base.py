@@ -23,36 +23,7 @@ from openviking_cli.utils import get_logger
 
 from .token_usage import TokenUsageTracker
 
-_QUOTE_OR_THINK_RE = re.compile(r'"|<think>')
-# A quoted string on one line; the group is empty when the string has no end.
-_QUOTED_RE = re.compile(r'"(?:[^"\\\r\n]|\\[^\r\n])*("?)')
-
-
-def _strip_reasoning(content: str) -> str:
-    """Remove ``<think>...</think>`` blocks, but not from a quoted string on one line.
-
-    A JSON answer can contain the tags as ordinary words, for example in the rule
-    "Never log <think>...</think> blocks". The text is read once, from start to end.
-    """
-    kept = []
-    start = position = no_string_before = 0
-    while match := _QUOTE_OR_THINK_RE.search(content, position):
-        position = match.end()
-        if match[0] == "<think>":
-            end = content.find("</think>", position)
-            if end < 0:
-                break
-            kept.append(content[start : match.start()])
-            start = position = end + len("</think>")
-        elif match.start() >= no_string_before:
-            quoted = _QUOTED_RE.match(content, match.start())
-            if quoted[1]:
-                position = quoted.end()
-            else:
-                no_string_before = quoted.end()
-    return "".join([*kept, content[start:]])
-
-
+_THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>")
 logger = get_logger(__name__)
 
 _usage_error_code: ContextVar[str] = ContextVar("vlm_usage_error_code", default="OK")
@@ -270,7 +241,7 @@ class VLMBase(ABC):
     @staticmethod
     def _clean_response(content: str) -> str:
         """Strip reasoning tags (e.g. ``<think>...</think>``) from model output."""
-        return _strip_reasoning(content).strip()
+        return _THINK_TAG_RE.sub("", content).strip()
 
     def is_available(self) -> bool:
         """Check if available"""
