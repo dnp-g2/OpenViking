@@ -2,9 +2,13 @@
 # SPDX-License-Identifier: AGPL-3.0
 """Reasoning blocks are removed from the text returned to VLM callers."""
 
+import json
+import time
+
 import httpx
 import pytest
 
+from openviking.models.vlm.base import VLMBase
 from openviking_cli.utils.config.vlm_config import VLMConfig
 
 
@@ -33,6 +37,11 @@ from openviking_cli.utils.config.vlm_config import VLMConfig
             'The "best" answer. Done.',
             id="quotes-outside-the-reasoning",
         ),
+        pytest.param(
+            'Pipe size 2"\r<think>check "size"</think>\rUse metric.',
+            'Pipe size 2"\r\rUse metric.',
+            id="open-quote-on-another-line",
+        ),
     ],
 )
 def test_completion_returns_only_final_text(mock_openai_transport, content, expected):
@@ -58,3 +67,20 @@ def test_completion_returns_only_final_text(mock_openai_transport, content, expe
         assert config.get_vlm_instance().get_completion("Summarize the note") == expected
     finally:
         config.close()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '<think>plan</think>{"body":'
+        + json.dumps(json.dumps({str(i): "x" for i in range(9_000)}))[:-3],
+        "<think>" + '"' * 200_000,
+        '<think>a</think>"' + '\\"' * 100_000,
+        '<think>a</think>"' * 20_000,
+    ],
+    ids=["cut-json", "quotes", "escaped-quotes", "many-blocks"],
+)
+def test_cleaning_a_long_answer_is_fast(content):
+    started = time.monotonic()
+    VLMBase._clean_response(content)
+    assert time.monotonic() - started < 2
