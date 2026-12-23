@@ -268,7 +268,9 @@ _FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})")
 _LINES = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*("?)|[{}\[\]]', re.DOTALL)
 _PLAN_KEY = re.compile(r"\bmutations[\"']?\s*:")
+_COLON = re.compile(r"\s*:")
 _MAX_OPEN_BRACES = 20
+_SOURCE_HEADER_PREFIX = "## Source: "
 _HEADINGS_AND_BLANKS = frozenset({"heading", "blank"})
 
 
@@ -343,7 +345,11 @@ def _tag_lines(text: str) -> list[_Line]:
 def _chunk_lines(chunk: str, *, separator: str) -> list[_Line]:
     """Tag one file chunk; the separator before it is charged to the chunk's first lines."""
     lines = _tag_lines(chunk)
-    if lines and lines[0].text.startswith("## Source: "):
+    # The source limit can end the material inside a source header, for example at "## Sou".
+    if lines and (
+        chunk.startswith(_SOURCE_HEADER_PREFIX) or _SOURCE_HEADER_PREFIX.startswith(chunk)
+    ):
+        lines[0].kind = "heading"
         lines[0].document_heading = False
     return _tag_lines(separator) + lines if separator else lines
 
@@ -1363,18 +1369,20 @@ class RuleService:
         }
 
     @staticmethod
-    def _json_object_end(text: str, start: int) -> int | None:
-        """Return where the JSON object at ``start`` ends, or None when it does not end."""
-        depth = 0
+    def _scan_json_object(text: str, start: int) -> tuple[int | None, int]:
+        """Return where the object at ``start`` ends, or None, and its count of mutations keys."""
+        depth = plan_keys = 0
         for token in _JSON_TOKEN.finditer(text, start):
             if token[0][0] == '"':
                 if not token[1]:
-                    return None
+                    return None, plan_keys
+                if depth == 1 and token[0] == '"mutations"' and _COLON.match(text, token.end()):
+                    plan_keys += 1
                 continue
             depth += 1 if token[0] in "{[" else -1
             if depth == 0:
-                return token.end()
-        return None
+                return token.end(), plan_keys
+        return None, plan_keys
 
     @staticmethod
     def _find_plan(text: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -1394,7 +1402,7 @@ class RuleService:
             try:
                 value, position = decoder.raw_decode(text, start)
             except (ValueError, RecursionError):
-                end = RuleService._json_object_end(text, start)
+                end, _ = RuleService._scan_json_object(text, start)
                 if end is None:
                     # Either the plan stops here, or this is a brace in the text around it.
                     following = text.find("{", start + 1)
@@ -1411,6 +1419,9 @@ class RuleService:
                     except (ValueError, RecursionError):
                         return None, "no_json"
             if isinstance(value, dict) and "mutations" in value:
+                # A parser keeps only the last of two lists with the same name.
+                if RuleService._scan_json_object(text, start)[1] > 1:
+                    return None, "invalid_shape"
                 plans.append(value)
         if len(plans) == 1:
             return plans[0], None
@@ -1436,7 +1447,10 @@ class RuleService:
                 [],
                 [
                     PlanProblem(
-                        None, "", "invalid_shape", "Expected one JSON object with a mutations list"
+                        None,
+                        "",
+                        "invalid_shape",
+                        "Expected one JSON object with one mutations list",
                     )
                 ],
                 None,

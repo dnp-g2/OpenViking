@@ -2982,7 +2982,7 @@ async def test_an_answer_without_a_mutations_list_is_sent_back():
     complete = _answer_model({}, {"mutations": [_uncertain("exact")], "reason": "second"})
     plan = await _build_with_answers(complete, source="exact")
     repair = complete.await_args_list[1].kwargs["prompt"]
-    assert "Expected one JSON object with a mutations list" in repair
+    assert "Expected one JSON object with one mutations list" in repair
     assert [m.evidence_spans for m in plan.mutations] == [["exact"]]
 
 
@@ -3038,9 +3038,22 @@ def test_a_complete_answer_with_small_errors_is_read(answer):
     assert count == 1
 
 
+def test_the_word_mutations_in_text_or_items_is_no_second_list():
+    item = json.dumps({"operation": "UNCERTAIN", "evidence_spans": ['a "mutations": [] b']})
+    answer = '{"mutations":[' + item + '],"reason":"the \\"mutations\\": [] list"}'
+    _, mutations, problems, count = RuleService._read_plan_answer(answer)
+    assert len(mutations) == count == 1 and problems == []
+
+
 @pytest.mark.parametrize(
     "answer",
-    ['{"mutations":[]} {"mutations":[' + _ITEM + "]}", '[{"mutations":[]},{"mutations":[]}]'],
+    [
+        '{"mutations":[]} {"mutations":[' + _ITEM + "]}",
+        '[{"mutations":[]},{"mutations":[]}]',
+        '{"mutations":[' + ",".join([_ITEM] * 65) + '],"mutations":[]}',
+        '{"mutations":[' + _ITEM + '],"reason":"r","mutations" : [' + _ITEM + ",]}",
+    ],
+    ids=["two-objects", "array", "two-lists", "two-lists-repaired"],
 )
 def test_an_answer_with_two_plans_is_sent_back(answer):
     _, mutations, problems, count = RuleService._read_plan_answer(answer)
@@ -3810,3 +3823,18 @@ async def test_section_batch_with_only_a_document_heading_is_sent(monkeypatch):
     )
 
     assert "Operators must not delete records." in prompts[0].rsplit("parsed_sources:", 1)[1]
+
+
+@pytest.mark.parametrize("kept", range(1, len("## Source: viking") + 1))
+@pytest.mark.asyncio
+async def test_section_batch_with_a_cut_source_header_is_not_sent(monkeypatch, kept):
+    chunks = [
+        "## Source: viking://resources/a.md\n# Title\n" + "a" * 1_016,
+        "## Source: viking://resources/b.md"[:kept],
+    ]
+    result, prompts, _ = await _run_section_compile(
+        monkeypatch, [{"mutations": []}] * 3, chunks=chunks, batch_tokens=256
+    )
+
+    assert [row["first_heading"] for row in result["batches"]] == ["# Title"]
+    assert len(prompts) == 1
