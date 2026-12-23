@@ -3022,6 +3022,8 @@ _PLAN = '{"mutations":[' + _ITEM + "]}"
         '```json\n{"mutations":[]}\n```\n~~~json\n{"mutations":[' + _ITEM + ",",
         '~~~\n{"mutations":[]}\n~~~\n````\n' + _PLAN + "\n````",
         '```json\n{"mutations":[]}\n```\r~~~json\r' + _PLAN + "\r~~~",
+        # The end of the reasoning is not clear, so the block can be a draft.
+        'private</think>". Draft:\n```json\n{"mutations":[]}\n```\nMore.</think>\n' + _PLAN,
         # The block is not closed, so the answer can be cut.
         "````json\n" + _PLAN + "\n```",
         "```json\n" + _PLAN + "\n~~~",

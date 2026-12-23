@@ -709,7 +709,19 @@ def test_section_batches_cut_many_headings_only_between_lines():
 
 @pytest.mark.parametrize(
     "divider",
-    ["-" * 20, "***", "_ _ _", "=====", "<!-- Page 3 -->", "Retention\n---", "Retention\n====="],
+    [
+        "-" * 20,
+        "***",
+        "_ _ _",
+        "=====",
+        "<!-- Page 3 -->",
+        "<!--\nRetention\n-->",
+        "<!-- Retention\n\nschedule -->",
+        "Retention\n---",
+        "Retention\n=",
+        "Retention\n-",
+        "Two lines of\nretention text\n---",
+    ],
 )
 @pytest.mark.parametrize("gap", ["\n", "\n\n"])
 def test_section_batches_divider_does_not_separate_a_caption_from_its_table(divider, gap):
@@ -746,6 +758,7 @@ def test_section_batches_page_comment_stays_with_its_table(before):
         ("", "\n***\nMore text."),
         ("", "\n<!-- Page 4 -->\nMore text."),
         ("First line.\nSecond line.\n---\n", "\n<!-- Page 4 -->"),
+        ("<!--\nNote\n-->\n", "\n<!--\nNote\n-->\nMore text."),
     ],
 )
 def test_section_batches_divider_does_not_cut_a_paragraph_that_fits(before, after):
@@ -766,3 +779,41 @@ def test_section_batches_heading_and_divider_move_with_their_paragraph():
     batches = _build_section_batches("", [first + second], max_tokens=256, hard_max_tokens=512)
 
     assert _sources(batches) == [first, second]
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"])
+def test_section_batches_text_without_spaces_does_not_cut_its_heading(eol):
+    heading = "# Passenger safety, evacuation and reports for all operators and services. Part II"
+    source = "## Source: viking://resources/doc.md" + eol + heading + eol + "安全管理" * 70
+
+    batches = _build_section_batches("", [source], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, heading)
+    assert "".join(_sources(batches)) == source
+
+
+@pytest.mark.parametrize("before", ["", "\n", "***\n", "## Source: viking://resources/doc.md\n"])
+@pytest.mark.parametrize("words", [193, 195])
+def test_section_batches_title_that_fits_is_not_cut(before, words):
+    title = "Notice. " + "word " * words + "Operators must keep signed reports."
+    assert estimate_text_tokens(title) <= 256
+    source = before + title + "\n---\nStaff must sign."
+
+    batches = _build_section_batches("", [source], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, title)
+    if estimate_text_tokens(title + "\n---") <= 256:
+        assert _in_one_batch(batches, title + "\n---")
+    assert "".join(_sources(batches)) == source
+
+
+@pytest.mark.parametrize("before", ["", "\n", "## Source: viking://resources/doc.md\n"])
+def test_section_batches_consecutive_headings_that_fit_stay_together(before):
+    headings = "# Safety\n## " + "word " * 194 + "Operators must not delete files."
+    assert 250 <= estimate_text_tokens(headings) <= 256
+    source = before + headings + "\n\nStaff must sign."
+
+    batches = _build_section_batches("", [source], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, headings)
+    assert "".join(_sources(batches)) == source

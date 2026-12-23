@@ -268,11 +268,11 @@ _LINES = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _SOURCE_HEADER_PREFIX = "## Source: "
 # A fence line of a model answer: 3 or more backticks or tildes, then an optional label.
 _ANSWER_FENCE = re.compile(r"(?:^|(?<=[\r\n]))[ \t]*(`{3,}|~{3,})([^\r\n]*)")
-# Lines that end a paragraph and are no text of it: horizontal rules and one-line HTML
-# comments (the PDF parser writes "<!-- Page 3 -->" directly before the text of a page).
+# Lines that end a paragraph and are no text of it: horizontal rules and HTML comments (the
+# PDF parser writes "<!-- Page 3 -->" directly before the text of a page).
 _DIVIDER = re.compile(r" {0,3}(?:([-*_])(?:[ \t]*\1){2,}|={2,})[ \t]*")
 _COMMENT = re.compile(r"[ \t]*<!--(?:(?!-->).)*-->[ \t]*")
-_TITLE_UNDERLINE = re.compile(r" {0,3}(?:-{2,}|={2,})[ \t]*")
+_TITLE_UNDERLINE = re.compile(r" {0,3}(?:-+|=+)[ \t]*")
 _HEADINGS_AND_BLANKS = frozenset({"heading", "blank"})
 _LEAD_KINDS = _HEADINGS_AND_BLANKS | {"title", "divider", "comment"}
 
@@ -322,8 +322,11 @@ def _tag_lines(text: str) -> list[_Line]:
     lines: list[_Line] = []
     fence: tuple[str, int] | None = None
     fence_id = -1
+    in_comment = False
     for line in _LINES.findall(text):
         body = line.rstrip("\r\n")
+        ends_comment = in_comment and body.rstrip().endswith("-->")
+        in_comment = in_comment and "-->" not in body
         if fence is not None:
             char, length = fence
             closes = bool(re.fullmatch(rf" {{0,3}}{re.escape(char)}{{{length},}}[ \t]*", body))
@@ -345,18 +348,18 @@ def _tag_lines(text: str) -> list[_Line]:
             lines.append(_Line(line, "heading", document_heading=True))
         elif body.lstrip().startswith("|"):
             lines.append(_Line(line, "table"))
-        elif (
-            lines
-            and lines[-1].kind == "text"
-            and (len(lines) < 2 or lines[-2].kind != "text")
-            and _TITLE_UNDERLINE.fullmatch(body)
-        ):
-            lines[-1].kind = "title"
-            lines.append(_Line(line, "title"))
-        elif _DIVIDER.fullmatch(body):
+        elif lines and lines[-1].kind == "text" and _TITLE_UNDERLINE.fullmatch(body):
+            if len(lines) < 2 or lines[-2].kind != "text":
+                lines[-1].kind = "title"
+            lines.append(_Line(line, "title" if lines[-1].kind == "title" else "divider"))
+        elif ends_comment or _DIVIDER.fullmatch(body):
             lines.append(_Line(line, "divider"))
         elif _COMMENT.fullmatch(body):
             lines.append(_Line(line, "comment"))
+        elif body.lstrip().startswith("<!--") and "-->" not in body:
+            # The first and the last line of a longer comment are dividers.
+            lines.append(_Line(line, "divider"))
+            in_comment = True
         else:
             lines.append(_Line(line, "text"))
     return lines
@@ -560,31 +563,51 @@ def _whole_lead_lines(lines: list[_Line], max_tokens: int) -> list[list[_Line]]:
     """Cut the headings, dividers and blank lines before a text only between lines, when
     they are too big together. The text after them stays one part."""
     lead = _lead_end(lines)
-    if _lines_tokens(lines[:lead]) <= max_tokens:
+    text = "".join(line.text for line in lines)
+    first, rest = _take_text_prefix(text, max_tokens)
+    if not rest or len(first) >= sum(len(line.text) for line in lines[:lead]):
         return [lines]
+    after_header = _source_header_end(lines)
+    while after_header < lead and lines[after_header].kind == "blank":
+        after_header += 1
+    # Headings that fit without the source header and the blank lines stay together.
+    parts = _fitting_parts(lines[after_header:lead], max_tokens, cut_headings=False)
+    if parts is None:
+        parts = _pack_lines(lines[after_header:lead], max_tokens)
+    return [part for part in (lines[:after_header], *parts, lines[lead:]) if part]
+
+
+def _pack_lines(lines: list[_Line], max_tokens: int) -> list[list[_Line]]:
+    """Pack whole lines into parts of at most ``max_tokens``; a larger line is a part alone."""
     items: list[list[_Line]] = []
-    for line in lines[:lead]:
+    for line in lines:
         if line.kind == "title" and items and items[-1][0].kind == "title" and len(items[-1]) == 1:
             items[-1].append(line)  # A title and its underline.
         else:
             items.append([line])
+
+    def split(item: list[_Line]) -> list[list[_Line]]:
+        # The line end or the underline alone must not cut a heading or title that fits.
+        if _lines_tokens(item) <= max_tokens:
+            return [item]
+        body = item[-1].text.rstrip("\r\n")
+        line_end = [_Line(item[-1].text[len(body) :], "blank")] if body != item[-1].text else []
+        bare = [*item[:-1], replace(item[-1], text=body)]
+        if len(item) > 1 and _lines_tokens(bare) > max_tokens:
+            return [*split(item[:-1]), item[-1:]]
+        return [bare, line_end] if line_end else [bare]
+
+    pieces = [piece for item in items for piece in split(item)]
     parts: list[list[_Line]] = []
     units = 0
-    for item in items:
-        body = item[-1].text.rstrip("\r\n")
-        split = [item]
-        if _lines_tokens(item) > max_tokens and body != item[-1].text:
-            # The line end alone must not cut a heading that fits.
-            line_end = _Line(item[-1].text[len(body) :], "blank")
-            split = [[*item[:-1], replace(item[-1], text=body)], [line_end]]
-        for part in split:
-            part_units = sum(estimate_text_token_units(line.text) for line in part)
-            if not parts or (units + part_units + 3) // 4 > max_tokens:
-                parts.append([])
-                units = 0
-            parts[-1].extend(part)
-            units += part_units
-    return [*parts, lines[lead:]] if lead < len(lines) else parts
+    for piece in pieces:
+        piece_units = sum(estimate_text_token_units(line.text) for line in piece)
+        if not parts or (units + piece_units + 3) // 4 > max_tokens:
+            parts.append([])
+            units = 0
+        parts[-1].extend(piece)
+        units += piece_units
+    return parts
 
 
 def _section_pieces(
@@ -1490,6 +1513,9 @@ class RuleService:
                 or len(closing[1]) < len(opening[1])
                 or closing[2].strip()
             ):
+                raise
+            # The end of the reasoning is not clear, so the block can be a draft.
+            if "</think>" in content[: opening.start()] + content[closing.end() :]:
                 raise
             parsed = decoder.decode(content[opening.end() : closing.start()])
         # An unpaired surrogate (for example "\ud800") cannot be stored; UnicodeError is a
