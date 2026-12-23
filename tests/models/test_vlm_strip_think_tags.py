@@ -18,6 +18,21 @@ from openviking_cli.utils.config.vlm_config import VLMConfig
             id="preserve-json-between-reasoning-blocks",
         ),
         pytest.param("<think>no final answer</think>", "", id="reasoning-only"),
+        pytest.param(
+            '<think>the "plan"</think>{"content": "Never log <think>...</think> blocks."}',
+            '{"content": "Never log <think>...</think> blocks."}',
+            id="tags-inside-a-json-string",
+        ),
+        pytest.param(
+            '```json\n{"a": "say \\"no\\" <think>x</think>"}\n```\n<think>done</think>',
+            '```json\n{"a": "say \\"no\\" <think>x</think>"}\n```',
+            id="tags-inside-a-string-with-quotes",
+        ),
+        pytest.param(
+            'The "best" answer. <think>why "this"</think>Done.',
+            'The "best" answer. Done.',
+            id="quotes-outside-the-reasoning",
+        ),
     ],
 )
 def test_completion_returns_only_final_text(mock_openai_transport, content, expected):
