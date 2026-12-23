@@ -3018,6 +3018,18 @@ _PLAN = '{"mutations":[' + _ITEM + "]}"
         '{"mutations":[' + ",".join([_ITEM] * 65) + '],"mutations":[]}',
         '{"mutations":[' + _ITEM + '],"mutat\\u0069ons":[]}',
         '```json\n{"mutations":[]}\n```\n```json\n' + _PLAN + "\n```",
+        '```json\n{"mutations":[]}\n```\n~~~json\n' + _PLAN + "\n~~~",
+        '```json\n{"mutations":[]}\n```\n~~~json\n{"mutations":[' + _ITEM + ",",
+        '~~~\n{"mutations":[]}\n~~~\n````\n' + _PLAN + "\n````",
+        '```json\n{"mutations":[]}\n```\r~~~json\r' + _PLAN + "\r~~~",
+        # The block is not closed, so the answer can be cut.
+        "````json\n" + _PLAN + "\n```",
+        "```json\n" + _PLAN + "\n~~~",
+        "~~~json\n" + _PLAN + "\n~~~ and more",
+        # A text that cannot be stored.
+        '{"mutations":[{"operation":"\\ud800"}]}',
+        '{"mutations":[' + _ITEM + '],"reason":"\\udfff"}',
+        '{"mutations":[' + _ITEM + '],"\\ud800":1}',
     ],
 )
 @pytest.mark.asyncio
@@ -3044,6 +3056,19 @@ async def test_an_answer_that_is_not_one_complete_json_object_is_sent_back(answe
         "```json\n" + _PLAN + "\n```",
         "```\n" + _PLAN + "\n```",
         "The plan:\n```json\n" + _PLAN + "\n```\nDone [1].",
+        "``` json\n" + _PLAN + "\n```",
+        "```JSON\n" + _PLAN + "\n```",
+        "```json title=plan\n" + _PLAN + "\n```",
+        "````json\n" + _PLAN + "\n````",
+        "```json\n" + _PLAN + "\n`````  ",
+        "~~~json\n" + _PLAN + "\n~~~",
+        "  ~~~\r\n" + _PLAN + "\r\n  ~~~~\r\n",
+        "```json\r" + _PLAN + "\r```",
+        '{"mutations":[' + _ITEM + '],"reason":"\\ud83d\\ude00 and ~~~ and ```"}',
+        '{\n"mutations":[' + _ITEM + '],\n"reason":\n"```"\n}',
+        '```json\n{"mutations":[' + _ITEM + '],"reason":\n"~~~"}\n```',
+        '```\n{"mutations":[' + _ITEM + '],"reason":\n"```"}\n```',
+        '```json\n{"mutations":[],"reason":\n"```"}\n```\n'.replace("[]", "[" + _ITEM + "]"),
         "The source uses { for opening. Here are the mutations:\n```json\n" + _PLAN + "\n```",
         '{"mutations":[' + _ITEM + '],"reason":"uses } and [ and \\"mutations\\": [] in text"}',
     ],
@@ -3581,6 +3606,8 @@ async def test_compile_setting_zero_keeps_token_batches(monkeypatch):
     assert seen == [part for _, part in _build_material_batches(*calls[0][0], **calls[0][1])]
     assert "".join(seen) == "\n\n".join(chunks)
     assert result["batches"][0]["first_heading"] == "# Part 0"
+    # This splitter does not look at tables or code blocks, so it reports no value.
+    assert [row["protected_block_cut"] for row in result["batches"]] == [None] * len(seen)
 
 
 @pytest.mark.asyncio

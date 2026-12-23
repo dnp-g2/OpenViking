@@ -30,20 +30,55 @@ def describe_problems(problems: Sequence[PlanProblem]) -> str:
     return "\n".join(lines)
 
 
+MAX_SUGGESTION_QUOTE_CHARS = 2_000
+
+
+def _word_pattern(word: str, runs: list[str]) -> str:
+    """Match one quoted word, with up to 3 more Markdown marks at each place between its parts.
+
+    A run of marks is one item with a fixed range, and its neighbors are never marks. The
+    search then has one way to read each run, so it cannot take exponential time. The runs
+    of the quote go to ``runs``, one per group of the pattern.
+    """
+    items = []
+    marks = ""
+    for part in [*re.findall(r"[*_`]+|[^\W_]+|[^\w\s]", word), ""]:
+        if part and part[0] in "*_`":
+            marks = part
+            continue
+        if marks:
+            runs.append(marks)
+            items.append(f"([*_`]{{{len(marks)},{len(marks) + 3}}})")
+        else:
+            items.append("[*_`]{0,3}")
+        items.append(re.escape(part))
+        marks = ""
+    return "".join(items)
+
+
+def _has_marks(run: str, found: str) -> bool:
+    """Return True when the marks of the quote are in the found marks, in the same order."""
+    rest = iter(found)
+    return all(mark in rest for mark in run)
+
+
 def suggest_source_quote(quote: str, texts: Sequence[str]) -> str | None:
     """Find probable source text for a wrong quote. Never accept it as evidence."""
     words = quote.split()
-    if not words:
+    # The search is a help for the repair request; a very long quote goes without it.
+    if not words or len(quote) > MAX_SUGGESTION_QUOTE_CHARS:
         return None
-    marks = r"[*_`]{0,3}"
-    pattern = r"\s+(?!\s)".join(
-        marks + marks.join(re.escape(part) for part in re.findall(r"\w+|[^\w\s]", word)) + marks
-        for word in words
-    )
+    runs: list[str] = []
+    pattern = r"\s+(?!\s)".join(_word_pattern(word, runs) for word in words)
     left = r"(?<![\w*_`])" if re.match(r"[\w*_`]", words[0]) else ""
     right = r"(?![\w*_`])" if re.search(r"[\w*_`]$", words[-1]) else ""
     pattern = re.compile(rf"(?={left}({pattern}){right})")
-    found = [m[1] for text in texts for m in pattern.finditer(text)]
+    found = [
+        m[1]
+        for text in texts
+        for m in pattern.finditer(text)
+        if all(_has_marks(run, m[group]) for group, run in enumerate(runs, 2))
+    ]
     return found[0] if len(set(found)) == 1 else None
 
 

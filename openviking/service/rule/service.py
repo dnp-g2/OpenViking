@@ -266,6 +266,8 @@ _FENCE_OPEN = re.compile(r" {0,3}(`{3,}|~{3,})")
 # str.splitlines() also splits at form feeds and other characters that Markdown keeps in a line.
 _LINES = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _SOURCE_HEADER_PREFIX = "## Source: "
+# A fence line of a model answer: 3 or more backticks or tildes, then an optional label.
+_ANSWER_FENCE = re.compile(r"(?:^|(?<=[\r\n]))[ \t]*(`{3,}|~{3,})([^\r\n]*)")
 _HEADINGS_AND_BLANKS = frozenset({"heading", "blank"})
 
 
@@ -483,24 +485,30 @@ def _source_header_end(lines: list[_Line]) -> int:
 def _fitting_parts(
     lines: list[_Line], max_tokens: int, *, cut_headings: bool
 ) -> list[list[_Line]] | None:
-    """Cut headings or a source header before ``lines``, or blank lines and the line end after
-    them, so that the rest fits ``max_tokens``. Return None when the rest is still too big."""
+    """Cut a source header, the blank lines after it or headings before ``lines``, or blank
+    lines and the line end after them, so that the rest fits ``max_tokens``. Return None when
+    the rest is still too big."""
     if _lines_tokens(lines) <= max_tokens:
         return [lines]
     header = _source_header_end(lines)
+    after_header = header
+    while header and after_header < len(lines) and lines[after_header].kind == "blank":
+        after_header += 1
     lead = 0
     while lead < len(lines) and lines[lead].kind in _HEADINGS_AND_BLANKS:
         lead += 1
     last = len(lines)
-    while last > lead and lines[last - 1].kind == "blank":
+    while last and lines[last - 1].kind == "blank":
         last -= 1
-    if last == lead:
+    if not last:
         return None
     body = lines[last - 1].text.rstrip("\r\n")
     line_end = _Line(lines[last - 1].text[len(body) :], "blank")
     bare = [*lines[: last - 1], replace(lines[last - 1], text=body)]
     ends = [(lines, []), (lines[:last], lines[last:]), (bare, [line_end, *lines[last:]])]
-    for start in (0, header, lead) if cut_headings else (0, header):
+    # Headings alone (``lead`` at the end) still lose a source header that makes them too big.
+    starts = [0, header, after_header, *([lead] if cut_headings else [])]
+    for start in dict.fromkeys(starts):
         for kept, tail in ends:
             if start < last and _lines_tokens(kept[start:]) <= max_tokens:
                 return [part for part in (lines[:start], kept[start:], tail) if part]
@@ -676,7 +684,7 @@ def _batch_report(
     plan: RuleCompilePlan,
     corrections: CompileCorrections,
     *,
-    protected_block_cut: bool,
+    protected_block_cut: bool | None,
     first_heading: str | None,
 ) -> dict[str, Any]:
     attempts = [row for row in corrections.attempts if row.get("batch") == batch]
@@ -1237,7 +1245,8 @@ class RuleService:
                 max_tokens=material_token_limit,
             )
             first_headings = _first_headings(source_chunks, [source for _, source in batches])
-            batch_meta = [(False, heading) for heading in first_headings]
+            # The splitter of this mode does not look at tables or code blocks.
+            batch_meta = [(None, heading) for heading in first_headings]
         await tracker.patch_task(
             task_id,
             TaskPatch(stage="planning_operations"),
@@ -1401,16 +1410,24 @@ class RuleService:
             raise ValueError("missing answer text")
         decoder = json.JSONDecoder(object_pairs_hook=unique_keys, parse_constant=reject_constant)
         try:
-            return decoder.decode(content)
+            parsed = decoder.decode(content)
         except ValueError:
-            fences = list(re.finditer(r"^[ \t]*```[^\r\n]*", content, re.MULTILINE))
+            # Every line that starts with a fence counts, so a second block is never missed.
+            fences = list(_ANSWER_FENCE.finditer(content))
+            if len(fences) != 2:
+                raise
+            opening, closing = fences
             if (
-                len(fences) != 2
-                or fences[0][0].strip() not in {"```", "```json"}
-                or fences[-1][0].strip() != "```"
+                closing[1][0] != opening[1][0]
+                or len(closing[1]) < len(opening[1])
+                or closing[2].strip()
             ):
                 raise
-            return decoder.decode(content[fences[0].end() : fences[-1].start()])
+            parsed = decoder.decode(content[opening.end() : closing.start()])
+        # An unpaired surrogate (for example "\ud800") cannot be stored; UnicodeError is a
+        # ValueError, so the answer is sent back like other wrong JSON.
+        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+        return parsed
 
     @staticmethod
     def _read_plan_answer(

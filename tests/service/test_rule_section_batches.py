@@ -413,6 +413,47 @@ def test_section_batches_header_does_not_cut_a_section_that_fits(prefix):
     assert "".join(_sources(batches)) == header + section
 
 
+@pytest.mark.parametrize("gap", ["", "\n", "\n\n\n", "\r\n"])
+@pytest.mark.parametrize("end", ["", "\n", "\n\n"])
+@pytest.mark.parametrize(
+    "headings",
+    [
+        "# " + "word " * 196 + "Operators must not delete archive files.",
+        "# Policy\n## " + "word " * 194 + "Operators must not delete archive files.",
+    ],
+    ids=["one-heading", "two-headings"],
+)
+def test_section_batches_header_does_not_cut_headings_that_fit(headings, gap, end):
+    assert estimate_text_tokens(headings) <= 256
+    header = "## Source: viking://resources/doc.md\n" + gap
+    assert estimate_text_tokens(header + headings) > 256
+
+    batches = _build_section_batches(
+        "", [header + headings + end], max_tokens=256, hard_max_tokens=512
+    )
+
+    assert _in_one_batch(batches, headings)
+    assert "".join(_sources(batches)) == header + headings + end
+    first_heading = headings.split("\n")[0][:200]
+    assert [batch.first_heading for batch in batches if not batch.empty] == [first_heading]
+
+
+@pytest.mark.parametrize("gap", ["\n", "\n\n\n", "\r\n", " \n\t\n"])
+def test_section_batches_blank_line_after_header_does_not_cut_a_section_that_fits(gap):
+    section = "# Audit\n" + "word " * 195 + "Operators must retain all signed reports."
+    assert estimate_text_tokens(section) == 256
+    header = "## Source: viking://resources/doc.md\n" + gap
+
+    batches = _build_section_batches("", [header + section], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, section)
+    assert "".join(_sources(batches)) == header + section
+    assert [(batch.empty, batch.first_heading) for batch in batches] == [
+        (True, None),
+        (False, "# Audit"),
+    ]
+
+
 @pytest.mark.parametrize("after", ["~~~\nexample code line\n~~~", _table(3), _table(80), "\n\n\n"])
 @pytest.mark.parametrize("words", [195, 196])
 def test_section_batches_paragraph_that_fits_is_not_cut(after, words):
