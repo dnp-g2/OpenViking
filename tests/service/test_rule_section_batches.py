@@ -783,7 +783,7 @@ def test_section_batches_heading_and_divider_move_with_their_paragraph():
 
 @pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"])
 def test_section_batches_text_without_spaces_does_not_cut_its_heading(eol):
-    heading = "# Passenger safety, evacuation and reports for all operators and services. Part II"
+    heading = "# " + "Passenger safety and evacuation " * 5 + "for operators. Part II"
     source = "## Source: viking://resources/doc.md" + eol + heading + eol + "安全管理" * 70
 
     batches = _build_section_batches("", [source], max_tokens=256, hard_max_tokens=512)
@@ -793,9 +793,9 @@ def test_section_batches_text_without_spaces_does_not_cut_its_heading(eol):
 
 
 @pytest.mark.parametrize("before", ["", "\n", "***\n", "## Source: viking://resources/doc.md\n"])
-@pytest.mark.parametrize("words", [193, 195])
+@pytest.mark.parametrize("words", [193, 197])
 def test_section_batches_title_that_fits_is_not_cut(before, words):
-    title = "Notice. " + "word " * words + "Operators must keep signed reports."
+    title = "word " * words + "Operators must sign. Keep all reports."
     assert estimate_text_tokens(title) <= 256
     source = before + title + "\n---\nStaff must sign."
 
