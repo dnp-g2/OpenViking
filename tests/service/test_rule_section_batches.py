@@ -679,3 +679,90 @@ def test_first_headings_follow_files_and_fences():
         [first, second], [joined[:cut], joined[cut:file_cut], joined[file_cut:]]
     ) == ["# A", None, "## Source: viking://x"]
     assert _first_headings([], [""]) == [None]
+
+
+_LONG_HEADING = "# " + "word " * 196 + "Operators must not delete archive files."
+
+
+@pytest.mark.parametrize("gap", ["\n", "\n\n", "\r\n"])
+@pytest.mark.parametrize("text", ["Staff must sign.", "Staff must sign. " * 100, _table(80)])
+def test_section_batches_header_does_not_cut_a_heading_before_text(gap, text):
+    source = "## Source: viking://resources/doc.md\n" + _LONG_HEADING + gap + text
+    assert estimate_text_tokens(_LONG_HEADING) == 256
+
+    batches = _build_section_batches("", [source], max_tokens=256, hard_max_tokens=4_000)
+
+    assert _in_one_batch(batches, _LONG_HEADING)
+    assert "".join(_sources(batches)) == source
+
+
+def test_section_batches_cut_many_headings_only_between_lines():
+    headings = [f"## {index}. Scope of part {index}. Records\n" for index in range(90)]
+    source = "## Source: viking://resources/doc.md\n" + "".join(headings) + "Staff must sign."
+
+    batches = _build_section_batches("", [source], max_tokens=256, hard_max_tokens=4_000)
+
+    assert all(_in_one_batch(batches, heading) for heading in headings)
+    assert all(estimate_text_tokens(batch.source) <= 256 for batch in batches)
+    assert "".join(_sources(batches)) == source
+
+
+@pytest.mark.parametrize(
+    "divider",
+    ["-" * 20, "***", "_ _ _", "=====", "<!-- Page 3 -->", "Retention\n---", "Retention\n====="],
+)
+@pytest.mark.parametrize("gap", ["\n", "\n\n"])
+def test_section_batches_divider_does_not_separate_a_caption_from_its_table(divider, gap):
+    captioned = "Table 1. Minimum retention in years" + gap + _table(28)
+    assert 240 <= estimate_text_tokens(captioned) <= 256
+    source = "## Source: viking://resources/doc.md\n" + divider + "\n" + captioned
+
+    batches = _build_section_batches("", [source], max_tokens=256, hard_max_tokens=4_000)
+
+    assert _in_one_batch(batches, captioned)
+    assert "".join(_sources(batches)) == source
+
+
+@pytest.mark.parametrize("before", ["", "Intro text.\n", "# Policy\n"])
+def test_section_batches_page_comment_stays_with_its_table(before):
+    # The PDF parser writes this comment directly before each table.
+    block = "<!-- Page 3 Table 1 -->\n" + _table(27)
+    assert 240 <= estimate_text_tokens(block) <= 256
+    source = "## Source: viking://resources/doc.md\n" + before + block
+
+    batches = _build_section_batches("", [source], max_tokens=256, hard_max_tokens=4_000)
+
+    assert _in_one_batch(batches, block)
+    assert "".join(_sources(batches)) == source
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        ("---\n", ""),
+        ("<!-- Page 3 -->\n", ""),
+        ("Title\n=====\n", ""),
+        ("Intro text.\n***\n", ""),
+        ("", "\n***\nMore text."),
+        ("", "\n<!-- Page 4 -->\nMore text."),
+        ("First line.\nSecond line.\n---\n", "\n<!-- Page 4 -->"),
+    ],
+)
+def test_section_batches_divider_does_not_cut_a_paragraph_that_fits(before, after):
+    paragraph = "word " * 195 + "Operators must never delete any archived records."
+    assert estimate_text_tokens(paragraph) == 256
+    source = "## Source: viking://resources/doc.md\n" + before + paragraph + after
+
+    batches = _build_section_batches("", [source], max_tokens=256, hard_max_tokens=512)
+
+    assert _in_one_batch(batches, paragraph)
+    assert "".join(_sources(batches)) == source
+
+
+def test_section_batches_heading_and_divider_move_with_their_paragraph():
+    first = "word " * 150 + "end.\n\n"
+    second = "# Policy\n---\n" + "word " * 150 + "Staff must sign."
+
+    batches = _build_section_batches("", [first + second], max_tokens=256, hard_max_tokens=512)
+
+    assert _sources(batches) == [first, second]

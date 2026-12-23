@@ -268,7 +268,13 @@ _LINES = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 _SOURCE_HEADER_PREFIX = "## Source: "
 # A fence line of a model answer: 3 or more backticks or tildes, then an optional label.
 _ANSWER_FENCE = re.compile(r"(?:^|(?<=[\r\n]))[ \t]*(`{3,}|~{3,})([^\r\n]*)")
+# Lines that end a paragraph and are no text of it: horizontal rules and one-line HTML
+# comments (the PDF parser writes "<!-- Page 3 -->" directly before the text of a page).
+_DIVIDER = re.compile(r" {0,3}(?:([-*_])(?:[ \t]*\1){2,}|={2,})[ \t]*")
+_COMMENT = re.compile(r"[ \t]*<!--(?:(?!-->).)*-->[ \t]*")
+_TITLE_UNDERLINE = re.compile(r" {0,3}(?:-{2,}|={2,})[ \t]*")
 _HEADINGS_AND_BLANKS = frozenset({"heading", "blank"})
+_LEAD_KINDS = _HEADINGS_AND_BLANKS | {"title", "divider", "comment"}
 
 
 @dataclass
@@ -300,14 +306,19 @@ class _SectionPiece:
     alone: bool = False
     cut: bool = False
     heading: str | None = None
-    # A heading line starts in this piece; the generated source header counts here.
-    has_heading: bool = False
+    # Only headings, dividers and blank lines, with a heading line that starts in this piece;
+    # the generated source header counts as a heading here.
+    lead: bool = False
     # Only white space and generated source headers.
     empty: bool = False
 
 
 def _tag_lines(text: str) -> list[_Line]:
-    """Split text into lines and tag each as heading, fence, table, blank or text."""
+    """Split text into lines and tag each one with its kind.
+
+    The kinds are heading, title (a one-line title and its underline), divider, comment,
+    fence, table, blank and text. Only a heading starts a section.
+    """
     lines: list[_Line] = []
     fence: tuple[str, int] | None = None
     fence_id = -1
@@ -334,6 +345,18 @@ def _tag_lines(text: str) -> list[_Line]:
             lines.append(_Line(line, "heading", document_heading=True))
         elif body.lstrip().startswith("|"):
             lines.append(_Line(line, "table"))
+        elif (
+            lines
+            and lines[-1].kind == "text"
+            and (len(lines) < 2 or lines[-2].kind != "text")
+            and _TITLE_UNDERLINE.fullmatch(body)
+        ):
+            lines[-1].kind = "title"
+            lines.append(_Line(line, "title"))
+        elif _DIVIDER.fullmatch(body):
+            lines.append(_Line(line, "divider"))
+        elif _COMMENT.fullmatch(body):
+            lines.append(_Line(line, "comment"))
         else:
             lines.append(_Line(line, "text"))
     return lines
@@ -370,24 +393,39 @@ def _is_heading_cut(lines: list[_Line], index: int) -> bool:
 
 
 def _is_caption(lines: list[_Line], index: int) -> bool:
-    """Return True when lines[index] is a one-line paragraph."""
+    """Return True when lines[index] is a one-line paragraph or a comment."""
     if lines[index].kind != "text":
-        return False
+        return lines[index].kind == "comment"
     if index == 0:
         return True
     previous = lines[index - 1]
-    # A paragraph starts after a blank line, a heading, a table or a closed fence.
-    return previous.kind in {"blank", "heading", "table"} or (
-        previous.kind == "fence" and previous.fence_end
-    )
+    # A paragraph starts after each line that is no text, but not in an open fence.
+    return previous.kind not in {"text", "fence"} or previous.fence_end
 
 
 def _is_block_cut(lines: list[_Line], index: int) -> bool:
     kind = lines[index].kind
-    if kind == "blank" or lines[index - 1].kind != "blank":
+    previous = lines[index - 1].kind
+    if kind in {"divider", "comment"}:
+        # It ends a paragraph, a table or a fence, and leads what comes after it.
+        return previous == "blank" or previous not in _LEAD_KINDS
+    if kind == "blank" or previous != "blank":
         return False
     # Keep a one-line caption with the table that follows it after one blank line.
     return not (kind == "table" and index >= 2 and _is_caption(lines, index - 2))
+
+
+def _lead_end(lines: list[_Line]) -> int:
+    """Return how many lines come before the first text, table (with its caption) or fence."""
+    lead = 0
+    while lead < len(lines) and lines[lead].kind in _LEAD_KINDS:
+        lead += 1
+    if lead < len(lines) and lines[lead].kind == "table":
+        for gap in (1, 2):
+            if lead >= gap and lines[lead - gap].kind == "comment":
+                if all(line.kind == "blank" for line in lines[lead - gap + 1 : lead]):
+                    return lead - gap
+    return lead
 
 
 def _protected_spans(block: list[_Line]) -> list[tuple[list[_Line], bool]]:
@@ -441,11 +479,16 @@ def _pieces(lines: list[_Line], max_tokens: int, *, alone: bool, cut: bool) -> l
     text = "".join(line.text for line in lines)
     headings: list[tuple[int, str | None]] = []
     offset = 0
+    lead_end = -1
     for line in lines:
-        if line.kind == "heading":
+        if line.kind in {"heading", "title"}:
             title = line.text.rstrip("\r\n")[:200] if line.document_heading else None
             headings.append((offset, title))
+        if lead_end < 0 and line.kind not in _LEAD_KINDS:
+            lead_end = offset
         offset += len(line.text)
+    if lead_end < 0:
+        lead_end = offset
     generated = _source_header_end(lines)
     content_start = sum(len(line.text) for line in lines[:generated])
     pieces: list[_SectionPiece] = []
@@ -464,7 +507,7 @@ def _pieces(lines: list[_Line], max_tokens: int, *, alone: bool, cut: bool) -> l
                 alone=alone,
                 cut=cut,
                 heading=heading,
-                has_heading=bool(titles),
+                lead=bool(titles) and end <= lead_end,
                 empty=not text[max(start, content_start) : end].strip(),
             )
         )
@@ -485,18 +528,16 @@ def _source_header_end(lines: list[_Line]) -> int:
 def _fitting_parts(
     lines: list[_Line], max_tokens: int, *, cut_headings: bool
 ) -> list[list[_Line]] | None:
-    """Cut a source header, the blank lines after it or headings before ``lines``, or blank
-    lines and the line end after them, so that the rest fits ``max_tokens``. Return None when
-    the rest is still too big."""
+    """Cut a source header, the blank lines after it or all headings and dividers before
+    ``lines``, or blank lines and the line end after them, so that the rest fits
+    ``max_tokens``. Return None when the rest is still too big."""
     if _lines_tokens(lines) <= max_tokens:
         return [lines]
     header = _source_header_end(lines)
     after_header = header
     while header and after_header < len(lines) and lines[after_header].kind == "blank":
         after_header += 1
-    lead = 0
-    while lead < len(lines) and lines[lead].kind in _HEADINGS_AND_BLANKS:
-        lead += 1
+    lead = _lead_end(lines)
     last = len(lines)
     while last and lines[last - 1].kind == "blank":
         last -= 1
@@ -515,6 +556,37 @@ def _fitting_parts(
     return None
 
 
+def _whole_lead_lines(lines: list[_Line], max_tokens: int) -> list[list[_Line]]:
+    """Cut the headings, dividers and blank lines before a text only between lines, when
+    they are too big together. The text after them stays one part."""
+    lead = _lead_end(lines)
+    if _lines_tokens(lines[:lead]) <= max_tokens:
+        return [lines]
+    items: list[list[_Line]] = []
+    for line in lines[:lead]:
+        if line.kind == "title" and items and items[-1][0].kind == "title" and len(items[-1]) == 1:
+            items[-1].append(line)  # A title and its underline.
+        else:
+            items.append([line])
+    parts: list[list[_Line]] = []
+    units = 0
+    for item in items:
+        body = item[-1].text.rstrip("\r\n")
+        split = [item]
+        if _lines_tokens(item) > max_tokens and body != item[-1].text:
+            # The line end alone must not cut a heading that fits.
+            line_end = _Line(item[-1].text[len(body) :], "blank")
+            split = [[*item[:-1], replace(item[-1], text=body)], [line_end]]
+        for part in split:
+            part_units = sum(estimate_text_token_units(line.text) for line in part)
+            if not parts or (units + part_units + 3) // 4 > max_tokens:
+                parts.append([])
+                units = 0
+            parts[-1].extend(part)
+            units += part_units
+    return [*parts, lines[lead:]] if lead < len(lines) else parts
+
+
 def _section_pieces(
     lines: list[_Line], source_budget: int, source_hard_limit: int
 ) -> list[_SectionPiece]:
@@ -522,7 +594,8 @@ def _section_pieces(
 
     def add(parts: list[list[_Line]]) -> None:
         for part in parts:
-            pieces.extend(_pieces(part, source_budget, alone=False, cut=False))
+            for lines in _whole_lead_lines(part, source_budget):
+                pieces.extend(_pieces(lines, source_budget, alone=False, cut=False))
 
     for section in _group_lines(lines, _is_heading_cut):
         if parts := _fitting_parts(section, source_budget, cut_headings=False):
@@ -580,12 +653,7 @@ def _build_section_batches(
 
     def is_lead(piece: _SectionPiece) -> bool:
         # Headings and blank lines alone would make a batch with no requirement in it.
-        return not piece.text.strip() or (
-            piece.has_heading
-            and all(
-                not line.strip() or _HEADING_LINE.match(line) for line in _LINES.findall(piece.text)
-            )
-        )
+        return piece.lead or not piece.text.strip()
 
     def flush() -> None:
         nonlocal group, units, closed, limit
@@ -612,7 +680,7 @@ def _build_section_batches(
             piece_units += estimate_text_token_units(group[index].text)
             if (piece_units + 3) // 4 > max_tokens:
                 break
-            if group[index].has_heading:
+            if group[index].lead:
                 start = index
         kept = group[start:]
         kept_units = sum(estimate_text_token_units(piece.text) for piece in kept)
